@@ -227,6 +227,35 @@ class MainActivityTest {
         assertEquals(listOf(true, false), store.running()!!.points.map { it.position != null })
         assertTrue(text(), text().endsWith("no position"))
 
+        // A tap on the notification itself also asks for the title.
+        ShadowSystemClock.advanceBy(10, TimeUnit.SECONDS)
+        val tap = shadowOf(shown().contentIntent)
+        assertTrue(tap.isActivity)
+        assertEquals(TitleActivity::class.java.name, tap.savedIntent.component!!.className)
+        val prompt = Robolectric.buildActivity(TitleActivity::class.java, tap.savedIntent).setup()
+        val screen = prompt.get().window.decorView
+        assertEquals("the waypoint is there before the title", 3, store.running()!!.points.size)
+        screen.descendants().filterIsInstance<EditText>().single().setText("Gatterl")
+        screen.tap("an")
+        picture(screen, "15-title")
+        service.startCommand(0, 4)
+        assertEquals("the lock screen button right after it adds nothing", 3, store.running()!!.points.size)
+        screen.tap("Done")
+        assertTrue(prompt.get().isFinishing)
+        prompt.pause().stop().destroy()
+        assertEquals("Gatterl an", store.running()!!.points.last().text)
+        assertTrue(text(), text().contains("Gatterl an"))
+
+        // Without a title, the waypoint stays as well. Only Delete removes it.
+        ShadowSystemClock.advanceBy(10, TimeUnit.SECONDS)
+        Robolectric.buildActivity(TitleActivity::class.java, tap.savedIntent).setup().pause().stop().destroy()
+        assertEquals(listOf("Gatterl an", ""), store.running()!!.points.takeLast(2).map { it.text })
+        ShadowSystemClock.advanceBy(10, TimeUnit.SECONDS)
+        val unwanted = Robolectric.buildActivity(TitleActivity::class.java, tap.savedIntent).setup()
+        unwanted.get().window.decorView.tap("Delete")
+        unwanted.pause().stop().destroy()
+        assertEquals(4, store.running()!!.points.size)
+
         store.delete(store.running()!!.id)
         HikeNotification.update(application)
         assertNull(shown())

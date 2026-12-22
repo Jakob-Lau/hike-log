@@ -10,7 +10,7 @@ import android.graphics.drawable.Icon
 import android.os.Bundle
 import java.time.ZoneId
 
-/** Shows the running hike on the lock screen, with a button that sets a waypoint. */
+/** Shows the running hike on the lock screen. A tap sets a waypoint and asks for its title, the button sets one without. */
 object HikeNotification {
     const val ID = 1
     private const val CHANNEL = "hike"
@@ -38,7 +38,6 @@ object HikeNotification {
             .setColor(context.getColor(R.color.accent))
             .setContentTitle(hike?.mountain?.ifBlank { null } ?: "Hike in progress")
             .setContentText(hike?.let(::text) ?: "")
-            .setContentIntent(PendingIntent.getActivity(context, 0, Intent(context, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_STATUS)
@@ -46,6 +45,10 @@ object HikeNotification {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .addExtras(Bundle().apply { putBoolean(REQUEST_LIVE_UPDATE, true) })
         if (hike != null) {
+            // Android opens this above the lock screen. For a button that opens a screen, it would ask to unlock the phone.
+            val addWithTitle = Intent(context, TitleActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            builder.setContentIntent(PendingIntent.getActivity(context, 0, addWithTitle, PendingIntent.FLAG_IMMUTABLE))
+                .setStyle(Notification.BigTextStyle().bigText("${text(hike)}\nTap here for a waypoint with a title"))
             // The button works without unlocking the phone, because it starts a service and does not open the app.
             val add = PendingIntent.getForegroundService(
                 context, 0, Intent(context, WaypointService::class.java).setAction(WaypointService.ADD), PendingIntent.FLAG_IMMUTABLE,

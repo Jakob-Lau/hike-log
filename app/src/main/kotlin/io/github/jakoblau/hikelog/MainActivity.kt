@@ -27,7 +27,6 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
@@ -69,7 +68,6 @@ class MainActivity : Activity() {
     /** The hike on the editing screen, before it is saved. */
     private var draft: SheetHike? = null
 
-
     /** Set if the user tapped a card to allow something, as opposed to the start of a hike. */
     private var askedForAccess = false
 
@@ -81,6 +79,15 @@ class MainActivity : Activity() {
     private var connectionFailed = false
     private var update: AppUpdate.Release? = null
     private var updateMessage = ""
+
+    private val onStoreChange: () -> Unit = {
+        runOnUiThread {
+            // Waypoints can also come from the lock screen.
+            if (showsStoredHikes() || screen is Screen.Recording) render()
+            showPosition()
+            HikeNotification.update(this)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,14 +116,7 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         if (screen is Screen.Recording) render()
-        store.onChange = {
-            runOnUiThread {
-                // Waypoints can also come from the lock screen.
-                if (showsStoredHikes() || screen is Screen.Recording) render()
-                showPosition()
-                HikeNotification.update(this)
-            }
-        }
+        store.onChange = onStoreChange
         HikeNotification.update(this)
         if (showsStoredHikes()) render()
         if (store.isConnected) loadSheetHikes()
@@ -125,7 +125,8 @@ class MainActivity : Activity() {
     private fun showsStoredHikes() = screen !is Screen.Recording && screen !is Screen.Finishing && screen !is Screen.SheetEditing && screen !is Screen.Map
 
     override fun onStop() {
-        store.onChange = null
+        // The screen for the title may have taken over already.
+        if (store.onChange === onStoreChange) store.onChange = null
         super.onStop()
     }
 
@@ -371,16 +372,7 @@ class MainActivity : Activity() {
             showPosition()
         }
         if (point.time != null) {
-            val words = row()
-            QUICK_WORDS.forEachIndexed { i, word ->
-                words.put(button(word, filled = false, height = 48, size = 15f) {
-                    val current = name.text.toString().trim()
-                    name.setText(if (current.isEmpty()) word else "$current $word")
-                    name.dismissDropDown()
-                    name.setSelection(name.text.length)
-                }, if (i == 0) 0 else 6)
-            }
-            content.put(HorizontalScrollView(this@MainActivity).apply { isHorizontalScrollBarEnabled = false; addView(words) }, 10)
+            content.put(quickWords(name), 10)
         }
 
         val dialog = AlertDialog.Builder(this@MainActivity)
@@ -1007,7 +999,5 @@ class MainActivity : Activity() {
         const val DOWNLOADING = "Downloading …"
         val SINGLE_DAY = Regex("""\d{1,2}\.\d{1,2}\.\d{2,4}""")
         val DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)
-        // German, because these words end up in a German spreadsheet.
-        val QUICK_WORDS = listOf("los", "an", "ab", "Abzweig", "Gipfel", "Hütte", "Pause", "Parkplatz", "Auto an")
     }
 }

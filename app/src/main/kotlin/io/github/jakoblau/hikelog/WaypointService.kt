@@ -41,22 +41,11 @@ class WaypointService : Service() {
         // Android requires this first, whatever happens next.
         startInForeground()
         when (intent?.action) {
-            ADD -> addWaypoint()
+            ADD -> store.running()?.let { hike -> addWaypoint(this)?.let { locator.locate(hike.id, it.id) } }
             LOCATE -> locator.locate(intent.getStringExtra(HIKE_ID) ?: "", intent.getStringExtra(POINT_ID) ?: "")
         }
         if (locator.isIdle) finish() else refresh()
         return START_NOT_STICKY
-    }
-
-    private fun addWaypoint() {
-        val hike = store.running() ?: return
-        // A second tap right after the first one is an accident.
-        if (SystemClock.elapsedRealtime() - lastAdded < PAUSE_MS) return
-        lastAdded = SystemClock.elapsedRealtime()
-        val point = Waypoint(LocalDate.now(), LocalTime.now().truncatedTo(ChronoUnit.MINUTES), "")
-        store.update(hike.id) { it.with(point) }
-        getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
-        locator.locate(hike.id, point.id)
     }
 
     private fun startInForeground() {
@@ -109,6 +98,19 @@ class WaypointService : Service() {
 
         private var active: WaypointService? = null
         private var lastAdded = -PAUSE_MS
+
+        /** Adds a waypoint without a title to the running hike. Returns null if there is no hike, or right after the last one. */
+        fun addWaypoint(context: Context): Waypoint? {
+            val store = HikeStore.get(context)
+            val hike = store.running() ?: return null
+            // A second tap right after the first one is an accident.
+            if (SystemClock.elapsedRealtime() - lastAdded < PAUSE_MS) return null
+            lastAdded = SystemClock.elapsedRealtime()
+            val point = Waypoint(LocalDate.now(), LocalTime.now().truncatedTo(ChronoUnit.MINUTES), "")
+            store.update(hike.id) { it.with(point) }
+            context.getSystemService(Vibrator::class.java)?.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
+            return point
+        }
 
         /** Finds the position of a waypoint that was set in the app, even if the phone is locked right after. */
         fun locate(context: Context, hikeId: String, pointId: String) {

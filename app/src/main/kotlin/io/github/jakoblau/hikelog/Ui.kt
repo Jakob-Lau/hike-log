@@ -12,6 +12,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -74,6 +75,20 @@ class Ui(private val context: Context) {
             }
         }
 
+    /** Buttons that add common words to the title of a waypoint. */
+    fun quickWords(name: AutoCompleteTextView): View {
+        val words = row()
+        QUICK_WORDS.forEachIndexed { i, word ->
+            words.put(button(word, filled = false, height = 48, size = 15f) {
+                val current = name.text.toString().trim()
+                name.setText(if (current.isEmpty()) word else "$current $word")
+                name.dismissDropDown()
+                name.setSelection(name.text.length)
+            }, if (i == 0) 0 else 6)
+        }
+        return HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false; addView(words) }
+    }
+
     private fun surface(color: Int, radius: Int): RippleDrawable {
         fun shape(fill: Int) = GradientDrawable().apply { setColor(fill); cornerRadius = dp(radius).toFloat() }
         return RippleDrawable(ColorStateList.valueOf(context.getColor(R.color.ripple)), shape(color), shape(-1))
@@ -89,6 +104,9 @@ class Ui(private val context: Context) {
     }
 
     private companion object {
+        // German, because these words end up in a German spreadsheet.
+        val QUICK_WORDS = listOf("los", "an", "ab", "Abzweig", "Gipfel", "Hütte", "Pause", "Parkplatz", "Auto an")
+
         val AS_BUTTON = object : View.AccessibilityDelegate() {
             override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
                 super.onInitializeAccessibilityNodeInfo(host, info)

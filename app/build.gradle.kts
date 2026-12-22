@@ -45,5 +45,7 @@ android {
 
 dependencies {
     testImplementation("junit:junit:4.13.2")
+    // Android only ships stubs of org.json for plain unit tests.
+    testImplementation("org.json:json:20240303")
     testImplementation("org.robolectric:robolectric:4.16")
 }

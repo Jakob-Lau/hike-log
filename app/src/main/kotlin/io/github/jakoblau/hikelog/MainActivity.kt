@@ -28,6 +28,7 @@ import android.widget.TextView
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.ApiException
+import org.json.JSONObject
 import java.io.IOException
 import java.time.LocalDate
 import java.time.LocalTime
@@ -44,6 +45,7 @@ class MainActivity : Activity() {
         data class Finishing(val id: String) : Screen()
         data class Details(val id: String) : Screen()
         data class SheetDetails(val position: String) : Screen()
+        object SheetEditing : Screen()
     }
 
     private lateinit var ui: Ui
@@ -51,6 +53,9 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private var screen: Screen = Screen.List
     private var saveForm: (() -> Unit)? = null
+
+    /** The hike on the editing screen, before it is saved. */
+    private var draft: SheetHike? = null
 
     /** What the settings say about the connection to the spreadsheet. */
     private var connectionMessage = ""
@@ -67,6 +72,10 @@ class MainActivity : Activity() {
         root.setOnApplyWindowInsetsListener { v, i -> applyInsets(v, i) }
         setContentView(root)
         store.running()?.let { screen = Screen.Recording(it.id) }
+        savedInstanceState?.getString(DRAFT)?.let {
+            draft = HikeJson.readSheetHike(JSONObject(it))
+            screen = Screen.SheetEditing
+        }
         render()
         if (store.hasPending()) UploadJob.schedule(this)
         if (savedInstanceState == null) onInstallResult(intent)
@@ -87,7 +96,7 @@ class MainActivity : Activity() {
         if (store.isConnected) loadSheetHikes()
     }
 
-    private fun showsStoredHikes() = screen !is Screen.Recording && screen !is Screen.Finishing
+    private fun showsStoredHikes() = screen !is Screen.Recording && screen !is Screen.Finishing && screen !is Screen.SheetEditing
 
     override fun onStop() {
         store.onChange = null
@@ -97,6 +106,12 @@ class MainActivity : Activity() {
     override fun onPause() {
         saveForm?.invoke()
         super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        saveForm?.invoke()
+        if (screen is Screen.SheetEditing) draft?.let { outState.putString(DRAFT, HikeJson.write(it).toString()) }
     }
 
     @Suppress("DEPRECATION")
@@ -115,6 +130,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when (val s = screen) {
             is Screen.Finishing -> open(Screen.Recording(s.id))
+            Screen.SheetEditing -> leaveSheetEditing()
             is Screen.Details, is Screen.SheetDetails, Screen.Settings -> open(Screen.List)
             else -> super.onBackPressed()
         }
@@ -136,6 +152,7 @@ class MainActivity : Activity() {
             is Screen.Finishing -> store.find(s.id)?.let(::showFinishing) ?: open(Screen.List)
             is Screen.Details -> store.find(s.id)?.let(::showDetails) ?: open(Screen.List)
             is Screen.SheetDetails -> store.sheetHikes.find { it.position == s.position }?.let(::showSheetDetails) ?: open(Screen.List)
+            Screen.SheetEditing -> draft?.let(::showSheetEditing) ?: open(Screen.List)
         }
         root.requestApplyInsets()
     }
@@ -175,6 +192,7 @@ class MainActivity : Activity() {
             content.put(card { open(Screen.SheetDetails(hike.position)) }, 10).apply {
                 put(label(hike.mountain, 18f, bold = true))
                 put(label(listOf(sheetDateText(hike), hike.area).filter { it.isNotEmpty() }.joinToString(" · "), 14f, muted), 2)
+                store.editOf(hike)?.let { put(label(editText(it), 14f, if (it.failed) warning else accent), 6) }
             }
         }
         footer().put(button("Start a new hike", height = 60, size = 18f) { startHike() })
@@ -422,12 +440,130 @@ class MainActivity : Activity() {
     private fun showSheetDetails(hike: SheetHike): Unit = with(ui) {
         header(hike.mountain, "Back") { open(Screen.List) }
         val content = scrollArea()
+        val edit = store.editOf(hike)
+        if (edit != null) content.put(label(editText(edit), 15f, if (edit.failed) warning else accent, bold = true), 4)
         fun unit(value: String, unit: String) = if (Rules.parseNumber(value) != null) "$value $unit" else value
         listOf(
             sheetDateText(hike), hike.area, hike.participants,
             listOf(unit(hike.distance, "km"), unit(hike.ascent, "m ascent"), unit(hike.duration, "h")).filter { it.isNotEmpty() }.joinToString(" · "),
         ).filter { it.isNotEmpty() }.forEach { content.put(label(it, 16f), 4) }
         hike.entries.forEach { showEntry(content, it.time, it.text) }
+
+        val footer = footer()
+        footer.put(button("Edit") {
+            draft = if (edit == null) hike.editable() else hike
+            open(Screen.SheetEditing)
+        })
+        if (edit != null) {
+            val row = footer.put(row(), 8)
+            if (edit.failed) {
+                row.put(button("Try again", filled = false) {
+                    store.retryEdit(hike)
+                    UploadJob.schedule(this@MainActivity)
+                }, weight = 1f)
+            }
+            row.put(button("Discard changes", filled = false) {
+                confirm("Discard your changes?", "The hike stays as it is in the spreadsheet.", "Discard") { store.discardEdit(hike) }
+            }, if (edit.failed) 8 else 0, 1f)
+        }
+    }
+
+    // ---------- Editing a hike from the spreadsheet ----------
+
+    private fun showSheetEditing(hike: SheetHike): Unit = with(ui) {
+        header(hike.mountain, "Cancel") { leaveSheetEditing() }
+        val content = scrollArea()
+        val names = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+        val area = labelled(content, "Area, for all hikes on this mountain", field(names, store.knownAreas), hike.area)
+        val participants = labelled(content, "Participants", field(names), hike.participants)
+        val date = labelled(content, "Date", field(), hike.date)
+        val distance = labelled(content, "Distance in km", field(), hike.distance)
+        val ascent = labelled(content, "Ascent in m", field(), hike.ascent)
+        val duration = labelled(content, "Duration in hours, or for example 3 d", field(), hike.duration)
+        content.put(label("Waypoints and remarks", 14f, muted), 20)
+        hike.entries.forEachIndexed { index, entry ->
+            showEntry(content, entry.time, entry.text.ifEmpty { "unnamed" }, named = entry.text.isNotEmpty()).setOnClickListener { editEntry(index, entry) }
+        }
+        content.put(button("Add waypoint or remark", filled = false) { editEntry(hike.entries.size, null) }, 10)
+
+        saveForm = {
+            draft = draft?.copy(
+                area = area.text.toString().trim(), participants = participants.text.toString().trim(), date = date.text.toString().trim(),
+                distance = distance.text.toString().trim(), ascent = ascent.text.toString().trim(), duration = duration.text.toString().trim(),
+            )
+        }
+        footer().put(button("Save", height = 60, size = 18f) {
+            if (date.text.isNotBlank() && date.text.toString().trim() != hike.date && Layout.dayIn(date.text.toString()) == null) {
+                date.error = "Write it like 26.09.2021 or 14. - 16.09.2023"
+                date.requestFocus()
+                return@button
+            }
+            saveForm?.invoke()
+            val changed = draft ?: return@button
+            if (hasChanges(changed)) {
+                store.edit(changed)
+                UploadJob.schedule(this@MainActivity)
+            }
+            closeSheetEditing(changed)
+        })
+    }
+
+    private fun hasChanges(hike: SheetHike): Boolean {
+        val stored = store.sheetHikes.find { it.position == hike.position } ?: return true
+        return hike != if (store.editOf(stored) == null) stored.editable() else stored
+    }
+
+    private fun leaveSheetEditing() {
+        saveForm?.invoke()
+        val hike = draft ?: return open(Screen.List)
+        if (hasChanges(hike)) confirm("Discard your changes?", "They have not been saved.", "Discard") { closeSheetEditing(hike) } else closeSheetEditing(hike)
+    }
+
+    private fun closeSheetEditing(hike: SheetHike) {
+        saveForm = null
+        draft = null
+        open(Screen.SheetDetails(hike.position))
+    }
+
+    private fun editEntry(index: Int, entry: SheetEntry?): Unit = with(ui) {
+        val content = column(20)
+        val time = labelled(content, "Time, empty for a remark", field(InputType.TYPE_CLASS_TEXT), entry?.time ?: "")
+        time.hint = "e.g. 9:15"
+        val text = labelled(content, "Text", field(), entry?.text ?: "")
+        fun changeEntries(change: MutableList<SheetEntry>.() -> Unit) {
+            saveForm?.invoke()
+            draft = draft?.let { it.copy(entries = it.entries.toMutableList().apply(change)) }
+            val scroll = (root.getChildAt(1) as ScrollView).scrollY
+            render()
+            (root.getChildAt(1) as ScrollView).let { it.post { it.scrollTo(0, scroll) } }
+        }
+        fun save() {
+            val done = SheetEntry(Layout.plainTime(time.text.toString().trim()), text.text.toString().trim(), entry?.source)
+            changeEntries {
+                if (entry != null) removeAt(index)
+                if (done.time.isNotEmpty() || done.text.isNotEmpty()) add(index, done)
+            }
+        }
+        val dialog = AlertDialog.Builder(this@MainActivity)
+            .setTitle(if (entry == null) "New waypoint or remark" else "Edit entry")
+            .setView(ScrollView(this@MainActivity).apply { addView(content) })
+            .setPositiveButton("Done") { _, _ -> save() }
+            .apply {
+                if (entry == null) {
+                    setNegativeButton("Cancel", null)
+                } else {
+                    setNegativeButton("Delete") { _, _ -> changeEntries { removeAt(index) } }
+                    setNeutralButton("Add below") { _, _ ->
+                        save()
+                        editEntry(minOf(index + 1, draft?.entries?.size ?: 0), null)
+                    }
+                }
+            }
+            .create()
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        dialog.show()
+        dialog.colorButtons()
+        (if (entry == null) time else text).requestFocus()
     }
 
     // ---------- Settings ----------
@@ -449,7 +585,8 @@ class MainActivity : Activity() {
             val row = footer.put(row(), 8)
             row.put(button("Reload hikes", filled = false) { loadSheetHikes() }, weight = 1f)
             row.put(button("Disconnect", filled = false) {
-                confirm("Disconnect the spreadsheet?", "Your hikes stay in the spreadsheet. Hikes that are only on this phone stay here.", "Disconnect") {
+                val unsaved = if (store.sheetHikes.any { store.editOf(it) != null }) " Changes that are not in the spreadsheet yet are lost." else ""
+                confirm("Disconnect the spreadsheet?", "Your hikes stay in the spreadsheet. Hikes that are only on this phone stay here.$unsaved", "Disconnect") {
                     connectionMessage = ""
                     store.disconnect()
                     render()
@@ -621,7 +758,7 @@ class MainActivity : Activity() {
     }
 
     private fun AlertDialog.colorButtons() {
-        listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { getButton(it).setTextColor(ui.accent) }
+        listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL).forEach { getButton(it).setTextColor(ui.accent) }
     }
 
     private fun statusText(hike: Hike): String = when (hike.status) {
@@ -630,6 +767,9 @@ class MainActivity : Activity() {
         Status.FAILED -> "Not uploaded: ${hike.message}"
         Status.UPLOADED -> if (hike.message.isBlank()) "Saved in the spreadsheet" else hike.message
     }
+
+    private fun editText(edit: SheetEdit): String =
+        if (edit.failed) "Changes not saved: ${edit.message}" else "Changes are saved as soon as there is a connection"
 
     private fun countText(hike: Hike) = hike.points.count { it.time != null }.let { if (it == 1) "1 waypoint" else "$it waypoints" }
     private fun dateText(d: LocalDate): String = d.format(DATE)
@@ -641,6 +781,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val CHOOSE_SPREADSHEET = 1
+        const val DRAFT = "draft"
         const val DOWNLOADING = "Downloading …"
         val SINGLE_DAY = Regex("""\d{1,2}\.\d{1,2}\.\d{2,4}""")
         val DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)

@@ -8,13 +8,13 @@ import android.content.ComponentName
 import android.content.Context
 import kotlin.concurrent.thread
 
-/** Uploads finished hikes as soon as there is a connection, even if the app is closed or the phone restarts. */
+/** Uploads finished and edited hikes as soon as there is a connection, even if the app is closed or the phone restarts. */
 class UploadJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         thread {
             val store = HikeStore.get(this)
             val api = GoogleAccess.api(this, store)
-            val retry = uploadPending(store, api::save)
+            val retry = uploadPending(store, api::save) or uploadEdits(store, api::save)
             // The new hikes are part of the list from the spreadsheet from now on. If this fails, the next start catches up.
             if (!retry && store.isConnected) runCatching { store.replaceSheetHikes(Layout.hikes(api.read())) }
             jobFinished(params, retry)
@@ -49,6 +49,23 @@ class UploadJob : JobService() {
                 } catch (e: SheetsException) {
                     retry = retry || e.retry
                     store.update(hike.id) { it.copy(status = if (e.retry) Status.PENDING else Status.FAILED, message = e.message ?: "") }
+                }
+            }
+            return retry
+        }
+
+        /** Returns true if something has to be tried again later. */
+        @Synchronized
+        fun uploadEdits(store: HikeStore, save: (SheetEdit) -> Unit): Boolean {
+            if (!store.isConnected) return false
+            var retry = false
+            store.pendingEdits().forEach { edit ->
+                try {
+                    save(edit)
+                    store.finishEdit(edit)
+                } catch (e: SheetsException) {
+                    retry = retry || e.retry
+                    store.failEdit(edit, e.message ?: "", e.retry)
                 }
             }
             return retry

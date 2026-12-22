@@ -111,6 +111,67 @@ class LayoutTest {
         assertEquals(4, sheet.columnCount)
     }
 
+    private fun edit(mountain: String, date: String, change: (SheetHike) -> SheetHike): SheetEdit {
+        val original = Layout.hikes(sheets.read()).single { it.mountain == mountain && it.date == date }
+        return SheetEdit(original, change(original.editable()).copy(hikeId = "new-id"))
+    }
+
+    private fun save(edit: SheetEdit): SheetHike {
+        sheets.apply(Layout.changes(sheets.read(), edit)!!)
+        assertNull("the edit is recognised as saved", Layout.changes(sheets.read(), edit))
+        return Layout.hikes(sheets.read()).single { it.hikeId == "new-id" }
+    }
+
+    @Test
+    fun `an edit only writes the cells that differ`() {
+        val edit = edit("Iseler", "26.09.2021") { it.copy(distance = "10,5", entries = it.entries.map { e -> if (e.text == "Pause") e.copy(text = "Rast") else e }) }
+        val written = Layout.changes(sheets.read(), edit)!!.getJSONArray("requests")
+        assertEquals(3, written.length())
+        val saved = save(edit)
+        assertEquals("10.5", saved.distance)
+        assertEquals(SheetEntry("12:25 - 13:00 Uhr", "Rast"), saved.entries[3])
+    }
+
+    @Test
+    fun `entries are added and removed without touching the other hike`() {
+        val sheet = { sheets.read().sheets.first { it.title == "Iseler" } }
+        val other = column(sheet(), 3, 1..20)
+        val saved = save(edit("Iseler", "26.09.2021") { hike ->
+            val (variant, ride, full, rest, weather) = hike.entries
+            hike.copy(entries = listOf(variant, SheetEntry("08:30", "Auto"), ride, SheetEntry("09:20", "ab"), SheetEntry("", "windy"), rest, weather, SheetEntry("15:00", "an")))
+                .also { assertEquals("voll", full.text) }
+        })
+        assertEquals(listOf("Klettersteig", "Auto", "Bahnfahrt", "ab", "windy", "Pause", "nice weather", "an"), saved.entries.map { it.text })
+        assertEquals(listOf("8:30 Uhr", "09:00", "9:20 Uhr", "", "12:25 - 13:00 Uhr", "", "nice weather", "15:00 Uhr"), column(sheet(), 1, 11..18))
+        assertEquals(other, column(sheet(), 3, 1..20))
+    }
+
+    @Test
+    fun `entries in one cell are edited in one cell`() {
+        val saved = save(edit("Iseler", "11.06.2003") { it.copy(entries = listOf(it.entries[0].copy(time = "10:15"), SheetEntry("11:00", "Gipfel"), it.entries[1])) })
+        assertEquals(listOf("10:15", "11:00", ""), saved.entries.map { it.time })
+        assertEquals(listOf("10:15 Uhr Bergstation an, 5€", "11:00 Uhr Gipfel", "20min Pause"), column(sheets.read().sheets.first { it.title == "Iseler" }, 3, 11..13))
+    }
+
+    @Test
+    fun `a hike that changed in the spreadsheet is not overwritten`() {
+        val first = edit("Iseler", "26.09.2021") { it.copy(participants = "Me") }
+        val second = edit("Iseler", "26.09.2021") { it.copy(participants = "You") }
+        save(first)
+        val error = runCatching { Layout.changes(sheets.read(), second) }.exceptionOrNull() as SheetsException
+        assertFalse(error.retry)
+    }
+
+    @Test
+    fun `editing goes on after the first edit was saved`() {
+        val first = edit("Iseler", "26.09.2021") { it.copy(entries = it.entries.drop(1) + SheetEntry("15:00", "an")) }
+        val second = first.copy(changed = first.changed.copy(entries = first.changed.entries.drop(1) + SheetEntry("16:00", "zu Hause")))
+        save(first)
+        val saved = save(second.after(first))
+        assertEquals(listOf("voll", "Pause", "nice weather", "an", "zu Hause"), saved.entries.map { it.text })
+        assertEquals(second.changed, HikeJson.readEdit(JSONObject(HikeJson.write(second).toString())).changed)
+    }
+
     @Test
     fun `a missing template is reported`() {
         val spreadsheet = Spreadsheet("x", emptyList())
@@ -173,6 +234,7 @@ class FakeSheets {
                     if (request.getString("dimension") == "ROWS") it.rows += request.getInt("length") else it.columns += request.getInt("length")
                 }
                 "updateCells" -> updateCells(request)
+                "insertRange", "deleteRange" -> shift(request.getJSONObject("range"), insert = name == "insertRange")
                 "createDeveloperMetadata" -> request.getJSONObject("developerMetadata").let {
                     val range = it.getJSONObject("location").getJSONObject("dimensionRange")
                     markers += Triple(range.getInt("sheetId"), range.getInt("startIndex"), it.getString("metadataValue"))
@@ -199,6 +261,20 @@ class FakeSheets {
                     else -> formulas += value.toString()
                 }
             }
+        }
+    }
+
+    private fun shift(range: JSONObject, insert: Boolean) {
+        val page = page(range.getInt("sheetId"))
+        val start = range.getInt("startRowIndex")
+        val count = range.getInt("endRowIndex") - start
+        check(start + count <= page.rows) { "outside the sheet" }
+        val columns = range.getInt("startColumnIndex") until range.getInt("endColumnIndex")
+        val affected = page.cells.filterKeys { it.second in columns && it.first >= start }
+        page.cells -= affected.keys
+        affected.forEach { (at, cell) ->
+            if (insert) page.cells[at.first + count to at.second] = cell
+            else if (at.first >= start + count) page.cells[at.first - count to at.second] = cell
         }
     }
 

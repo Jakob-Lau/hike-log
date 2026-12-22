@@ -136,7 +136,20 @@ object HikeJson {
         .put("date", hike.date).put("sortDate", hike.sortDate)
         .put("distance", hike.distance).put("ascent", hike.ascent).put("duration", hike.duration)
         .put("hikeId", hike.hikeId ?: JSONObject.NULL).put("position", hike.position)
-        .put("entries", JSONArray(hike.entries.map { JSONObject().put("time", it.time).put("text", it.text) }))
+        .put("entries", JSONArray(hike.entries.map { 
+            JSONObject().put("time", it.time).put("text", it.text).put("source", it.source ?: JSONObject.NULL)
+        }))
+
+    fun write(edit: SheetEdit): JSONObject = JSONObject()
+        .put("original", write(edit.original)).put("changed", write(edit.changed))
+        .put("failed", edit.failed).put("message", edit.message)
+
+    fun readEdit(json: JSONObject): SheetEdit = SheetEdit(
+        original = readSheetHike(json.getJSONObject("original")),
+        changed = readSheetHike(json.getJSONObject("changed")),
+        failed = json.getBoolean("failed"),
+        message = json.getString("message"),
+    )
 
     fun readSheetHike(json: JSONObject): SheetHike = SheetHike(
         mountain = json.getString("mountain"),
@@ -148,7 +161,9 @@ object HikeJson {
         ascent = json.getString("ascent"),
         duration = json.getString("duration"),
         entries = json.getJSONArray("entries").let { entries ->
-            (0 until entries.length()).map(entries::getJSONObject).map { SheetEntry(it.getString("time"), it.getString("text")) }
+            (0 until entries.length()).map(entries::getJSONObject).map {
+                SheetEntry(it.getString("time"), it.getString("text"), if (it.isNull("source")) null else it.getInt("source"))
+            }
         },
         hikeId = if (json.isNull("hikeId")) null else json.getString("hikeId"),
         position = json.getString("position"),

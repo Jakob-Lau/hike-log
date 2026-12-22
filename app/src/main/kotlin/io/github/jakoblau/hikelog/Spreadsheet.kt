@@ -6,7 +6,12 @@ import java.time.LocalDate
 import java.util.Locale
 
 /** One line of a hike in the spreadsheet: a time, a text or both. */
-data class SheetEntry(val time: String, val text: String)
+data class SheetEntry(
+    val time: String,
+    val text: String,
+    /** While the hike is edited: the index of this entry before the edit. Null for new entries. */
+    val source: Int? = null,
+)
 
 /** A hike as it stands in the spreadsheet. Values stay text, because older hikes were typed by hand. */
 data class SheetHike(
@@ -25,6 +30,22 @@ data class SheetHike(
     /** Sheet and column, which together identify the hike. */
     val position: String,
 )
+
+/** A change to a hike in the spreadsheet that has not been saved there yet. */
+data class SheetEdit(val original: SheetHike, val changed: SheetHike, val failed: Boolean = false, val message: String = "") {
+    /** The same edit after [saved] has reached the spreadsheet while the user was already changing the hike again. */
+    fun after(saved: SheetEdit): SheetEdit {
+        val indices = saved.changed.entries.withIndex().filter { it.value.source != null }.associate { it.value.source to it.index }
+        return SheetEdit(
+            saved.changed.settled(),
+            changed.copy(entries = changed.entries.map { entry -> entry.copy(source = entry.source?.let { indices[it] }) }),
+        )
+    }
+}
+
+fun SheetHike.settled(): SheetHike = copy(entries = entries.map { it.copy(source = null) })
+
+fun SheetHike.editable(): SheetHike = copy(entries = entries.mapIndexed { index, entry -> entry.copy(source = index) })
 
 class Cell(val text: String, val number: Double? = null)
 
@@ -120,6 +141,9 @@ object Layout {
     private val EPOCH: LocalDate = LocalDate.of(1899, 12, 30)
     private const val TIME = """\d{1,2}:\d{2}(?:\s*Uhr)?|\d{1,2}[.:]\d{2}\s*Uhr"""
     private val TIME_ONLY = Regex("(?:$TIME)", RegexOption.IGNORE_CASE)
+    private val SHORT_TIME = Regex("""\d{1,2}\.\d{2}""")
+    private val PLAIN_TIME = Regex("""\d{2}:\d{2}""")
+    private val SINGLE_DAY = Regex("""\d{1,2}\.\s*\d{1,2}\.\s*\d{2,4}""")
     private val TIME_AND_TEXT = Regex("($TIME)\\s+(.+)", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val DATE_IN_TEXT = Regex("""(\d{1,2})\.\s*(\d{1,2})\.\s*(\d{4}|\d{2})\b""")
 
@@ -135,9 +159,6 @@ object Layout {
     private fun hike(sheet: Sheet, column: Int): SheetHike {
         val date = sheet.cell(DATE, column)
         val day = date.number?.let { EPOCH.plusDays(it.toLong()) } ?: dayIn(date.text)
-        val entries = (FIRST_ENTRY..sheet.lastRow).mapNotNull { row ->
-            if (column == 2) entry(sheet.text(row, 1), sheet.text(row, 2)) else entry("", sheet.text(row, column))
-        }
         return SheetHike(
             mountain = sheet.text(MOUNTAIN, 2).ifEmpty { sheet.title },
             area = sheet.text(AREA, 2),
@@ -147,11 +168,18 @@ object Layout {
             distance = sheet.text(DISTANCE, column),
             ascent = sheet.text(ASCENT, column),
             duration = sheet.text(DURATION, column),
-            entries = listOfNotNull(entry("", sheet.text(VARIANT, column))) + entries,
+            entries = entries(sheet, column).map { it.second },
             hikeId = sheet.hikeIds[column],
             position = "${sheet.id}:$column",
         )
     }
+
+    /** The entries of a hike with their rows. */
+    private fun entries(sheet: Sheet, column: Int): List<Pair<Int, SheetEntry>> =
+        (listOf(VARIANT) + (FIRST_ENTRY..sheet.lastRow)).mapNotNull { row ->
+            val first = if (column == 2 && row != VARIANT) sheet.text(row, 1) else ""
+            entry(first, sheet.text(row, column))?.let { row to it }
+        }
 
     private fun entry(first: String, second: String): SheetEntry? = when {
         first.isEmpty() && second.isEmpty() -> null
@@ -163,10 +191,10 @@ object Layout {
     }
 
     /** "9:15 Uhr" becomes "09:15". Anything else, such as "12:25 - 13:00 Uhr", keeps its wording. */
-    private fun plainTime(text: String): String =
-        if (TIME_ONLY.matches(text)) text.replace(Regex("[^0-9.:]"), "").replace('.', ':').padStart(5, '0') else text
+    fun plainTime(text: String): String =
+        if (TIME_ONLY.matches(text) || SHORT_TIME.matches(text)) text.replace(Regex("[^0-9.:]"), "").replace('.', ':').padStart(5, '0') else text
 
-    private fun dayIn(text: String): LocalDate? = DATE_IN_TEXT.findAll(text).lastOrNull()?.destructured?.let { (day, month, year) ->
+    fun dayIn(text: String): LocalDate? = DATE_IN_TEXT.findAll(text).lastOrNull()?.destructured?.let { (day, month, year) ->
         runCatching { LocalDate.of(year.toInt().let { if (it < 100) 2000 + it else it }, month.toInt(), day.toInt()) }.getOrNull()
     }
 
@@ -200,14 +228,117 @@ object Layout {
             listOf(number(hike.distanceKm)), listOf(number(hike.ascentM)), listOf(duration(hike)), listOf(date(hike)), listOf(text(hike.participants)),
         ))
         if (entries.isNotEmpty()) requests += write(sheetId, POINTS, if (column == 2) 1 else column, entries)
-        requests += request("createDeveloperMetadata", "developerMetadata" to json(
-            "metadataKey" to METADATA_KEY, "metadataValue" to hike.id, "visibility" to "DOCUMENT",
-            "location" to json("dimensionRange" to json(
-                "sheetId" to sheetId, "dimension" to "COLUMNS", "startIndex" to column - 1, "endIndex" to column,
-            )),
-        ))
+        requests += marker(sheetId, column, hike.id)
         return json("requests" to JSONArray(requests))
     }
+
+    // ---------- Editing ----------
+
+    /**
+     * The changes that carry out [edit], or null if the spreadsheet already has them. Only cells that differ are
+     * written, so hand-typed values and formats of the others stay as they are.
+     */
+    fun changes(spreadsheet: Spreadsheet, edit: SheetEdit): JSONObject? {
+        val (sheet, column) = locate(spreadsheet, edit)
+        val old = edit.original
+        val new = edit.changed
+        val current = hike(sheet, column)
+        val areaIsSaved = old.area == new.area || current.area == new.area
+        if (sameColumn(current, new) && areaIsSaved && current.hikeId == new.hikeId) return null
+        if (!sameColumn(current, old)) {
+            throw SheetsException("This hike has been changed in the spreadsheet in the meantime. Discard your changes here and edit it again.", retry = false)
+        }
+        val requests = mutableListOf<JSONObject>()
+        fun put(row: Int, at: Int, cell: JSONObject) { requests += write(sheet.id, row, at, listOf(listOf(cell))) }
+        fun numberOrText(value: String) = Rules.parseNumber(value)?.let(::number) ?: text(value)
+        if (!areaIsSaved) put(AREA, 2, text(new.area))
+        if (old.distance != new.distance) put(DISTANCE, column, numberOrText(new.distance))
+        if (old.ascent != new.ascent) put(ASCENT, column, numberOrText(new.ascent))
+        if (old.duration != new.duration) put(DURATION, column, numberOrText(new.duration))
+        if (old.date != new.date) put(DATE, column, dayIn(new.date)?.takeIf { SINGLE_DAY.matches(new.date) }?.let(::day) ?: text(new.date))
+        if (old.participants != new.participants) put(PARTICIPANTS, column, text(new.participants))
+        requests += entryChanges(sheet, column, new.entries)
+        if (new.hikeId != null && current.hikeId == null) requests += marker(sheet.id, column, new.hikeId)
+        return json("requests" to JSONArray(requests))
+    }
+
+    private fun locate(spreadsheet: Spreadsheet, edit: SheetEdit): Pair<Sheet, Int> {
+        val id = edit.changed.hikeId
+        val all = spreadsheet.hikeSheets.flatMap { sheet -> (2..sheet.lastColumn).map { sheet to it } }
+        return all.find { (sheet, column) -> id != null && sheet.hikeIds[column] == id }
+            ?: all.find { (sheet, column) -> "${sheet.id}:$column" == edit.original.position }
+            ?: throw SheetsException("This hike is no longer in the spreadsheet.", retry = false)
+    }
+
+    /** Compares what stands in the column of the hike, no matter how numbers and dates are written. */
+    private fun sameColumn(a: SheetHike, b: SheetHike): Boolean {
+        fun number(value: String) = Rules.parseNumber(value) ?: value.trim()
+        fun content(hike: SheetHike) = listOf(
+            number(hike.distance), number(hike.ascent), number(hike.duration), hike.participants.trim(),
+            if (SINGLE_DAY.matches(hike.date)) dayIn(hike.date) else hike.date.trim(),
+            hike.entries.map { plainTime(it.time) to it.text.trim() },
+        )
+        return content(a) == content(b)
+    }
+
+    /** Works from the bottom to the top, so that the rows above keep their numbers. */
+    private fun entryChanges(sheet: Sheet, column: Int, entries: List<SheetEntry>): List<JSONObject> {
+        val old = entries(sheet, column)
+        val firstColumn = if (column == 2) 1 else column
+        val requests = mutableListOf<JSONObject>()
+        fun put(row: Int, at: Int, value: String) { requests += write(sheet.id, row, at, listOf(listOf(text(value)))) }
+        fun shift(name: String, row: Int, count: Int) {
+            requests += request(name, "shiftDimension" to "ROWS", "range" to json(
+                "sheetId" to sheet.id, "startRowIndex" to row - 1, "endRowIndex" to row - 1 + count,
+                "startColumnIndex" to firstColumn - 1, "endColumnIndex" to column,
+            ))
+        }
+
+        entries.forEach { entry ->
+            val (row, before) = old[entry.source ?: return@forEach]
+            if (before.time == entry.time && before.text == entry.text) return@forEach
+            when {
+                column != 2 || row == VARIANT || (before.time.isNotEmpty() && sheet.text(row, 1).isEmpty()) -> put(row, column, oneCell(entry))
+                // A remark in the first column stays there.
+                before.time.isEmpty() && sheet.text(row, 1).isNotEmpty() && entry.time.isEmpty() -> put(row, 1, entry.text)
+                else -> {
+                    if (before.time != entry.time) put(row, 1, timeText(entry.time))
+                    if (before.text != entry.text || sheet.text(row, 2) != entry.text) put(row, 2, entry.text)
+                }
+            }
+        }
+
+        val added = entries.count { it.source == null }
+        val lastRow = maxOf(old.lastOrNull()?.first ?: 0, POINTS - 1)
+        if (lastRow + added > sheet.rowCount) requests += append(sheet.id, "ROWS", lastRow + added - sheet.rowCount)
+
+        // New entries follow the entry above them. Without one they go before the next entry.
+        val insertions = mutableMapOf<Int, MutableList<SheetEntry>>()
+        entries.forEachIndexed { index, entry ->
+            if (entry.source != null) return@forEachIndexed
+            val above = entries.take(index).lastOrNull { it.source != null }?.let { old[it.source!!].first }
+            val below = entries.drop(index).firstOrNull { it.source != null }?.let { old[it.source!!].first }
+            val row = if (above != null && above >= FIRST_ENTRY) above + 1 else below?.takeIf { it >= FIRST_ENTRY } ?: POINTS
+            insertions.getOrPut(row) { mutableListOf() } += entry
+        }
+        val kept = entries.mapNotNull { it.source }.toSet()
+        val removed = old.filterIndexed { index, _ -> index !in kept }.map { it.first }
+        (insertions.keys + removed).sortedDescending().forEach { row ->
+            if (row in removed) if (row == VARIANT) put(row, column, "") else shift("deleteRange", row, 1)
+            insertions[row]?.let { new ->
+                shift("insertRange", row, new.size)
+                requests += write(sheet.id, row, firstColumn, new.map {
+                    if (column == 2) listOf(text(timeText(it.time)), text(it.text)) else listOf(text(oneCell(it)))
+                })
+            }
+        }
+        return requests
+    }
+
+    private fun oneCell(entry: SheetEntry): String = "${timeText(entry.time)} ${entry.text}".trim()
+
+    /** The opposite of [plainTime]. */
+    private fun timeText(time: String): String = if (PLAIN_TIME.matches(time)) time.removePrefix("0") + " Uhr" else time
 
     fun findSheet(spreadsheet: Spreadsheet, mountain: String): Sheet? {
         val wanted = normalized(mountain)
@@ -244,12 +375,7 @@ object Layout {
     private fun date(hike: Hike): JSONObject {
         val from = hike.days().first()
         val to = hike.days().last()
-        if (from == to) {
-            return json(
-                "userEnteredValue" to json("numberValue" to from.toEpochDay() - EPOCH.toEpochDay()),
-                "userEnteredFormat" to json("numberFormat" to json("type" to "DATE", "pattern" to "dd.mm.yyyy")),
-            )
-        }
+        if (from == to) return day(from)
         val start = when {
             from.year != to.year -> String.format(Locale.ROOT, "%02d.%02d.%d", from.dayOfMonth, from.monthValue, from.year)
             from.month != to.month -> String.format(Locale.ROOT, "%02d.%02d.", from.dayOfMonth, from.monthValue)
@@ -257,6 +383,11 @@ object Layout {
         }
         return text(start + String.format(Locale.ROOT, " - %02d.%02d.%d", to.dayOfMonth, to.monthValue, to.year))
     }
+
+    private fun day(date: LocalDate): JSONObject = json(
+        "userEnteredValue" to json("numberValue" to date.toEpochDay() - EPOCH.toEpochDay()),
+        "userEnteredFormat" to json("numberFormat" to json("type" to "DATE", "pattern" to "dd.mm.yyyy")),
+    )
 
     /** Written as a plain string, so that input such as "=..." never becomes a formula. */
     private fun text(value: String): JSONObject =
@@ -272,6 +403,13 @@ object Layout {
         // Only dates bring a format. Other cells keep the one from the template.
         "fields" to if (rows.flatten().any { it.has("userEnteredFormat") }) "userEnteredValue,userEnteredFormat.numberFormat" else "userEnteredValue",
     )
+
+    private fun marker(sheetId: Int, column: Int, hikeId: String): JSONObject = request("createDeveloperMetadata", "developerMetadata" to json(
+        "metadataKey" to METADATA_KEY, "metadataValue" to hikeId, "visibility" to "DOCUMENT",
+        "location" to json("dimensionRange" to json(
+            "sheetId" to sheetId, "dimension" to "COLUMNS", "startIndex" to column - 1, "endIndex" to column,
+        )),
+    ))
 
     private fun append(sheetId: Int, dimension: String, count: Int): JSONObject =
         request("appendDimension", "sheetId" to sheetId, "dimension" to dimension, "length" to count)

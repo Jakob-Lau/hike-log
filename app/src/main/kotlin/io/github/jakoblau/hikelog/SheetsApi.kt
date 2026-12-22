@@ -29,6 +29,11 @@ class SheetsApi(
         call("POST", ":batchUpdate", Layout.changes(spreadsheet, hike, newSheetId))
     }
 
+    /** Carries out a change once, even if it is called again after a lost answer. */
+    fun save(edit: SheetEdit) {
+        Layout.changes(read(), edit)?.let { call("POST", ":batchUpdate", it) }
+    }
+
     private fun call(method: String, path: String, body: JSONObject?): JSONObject {
         val token = accessToken()
         try {

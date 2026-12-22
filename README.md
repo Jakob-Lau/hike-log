@@ -6,6 +6,7 @@ Android app that records waypoints with their times during a hike and saves the 
 - Everything is stored on the phone first, so no connection is needed on the way.
 - Finished hikes are saved to the spreadsheet in the background as soon as there is a connection.
 - Hikes that are already in the spreadsheet are shown in the app, also without a connection.
+- Hikes in the spreadsheet can be edited in the app. Only the cells that you change are written.
 
 ## Install the app
 

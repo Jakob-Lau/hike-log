@@ -5,11 +5,13 @@ import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.UUID
 
 /** Keeps all hikes in one file on the phone and writes every change immediately. */
 class HikeStore private constructor(context: Context) {
     private val file = AtomicFile(File(context.filesDir, "hikes.json"))
     private val sheetFile = AtomicFile(File(context.filesDir, "sheet-hikes.json"))
+    private val editFile = AtomicFile(File(context.filesDir, "edits.json"))
     private val settings = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
     private var hikes: List<Hike> = read(file).map { HikeJson.read(it) }
 
@@ -29,9 +31,12 @@ class HikeStore private constructor(context: Context) {
     val isConnected: Boolean get() = spreadsheetId.isNotBlank()
 
     /** Copy of the hikes in the spreadsheet, so that they can be shown without a connection. */
-    @Volatile
-    var sheetHikes: List<SheetHike> = read(sheetFile).map(HikeJson::readSheetHike)
-        private set
+    private var savedSheetHikes: List<SheetHike> = read(sheetFile).map(HikeJson::readSheetHike)
+    private var edits: List<SheetEdit> = read(editFile).map(HikeJson::readEdit)
+
+    /** The hikes in the spreadsheet, including changes that have not been saved there yet. */
+    val sheetHikes: List<SheetHike>
+        @Synchronized get() = savedSheetHikes.map { hike -> edits.find { it.isFor(hike) }?.changed ?: hike }
 
     val knownMountains: List<String> get() = sheetHikes.map { it.mountain }.distinct()
     val knownAreas: List<String> get() = sheetHikes.map { it.area }.filter { it.isNotEmpty() }.distinct()
@@ -39,7 +44,48 @@ class HikeStore private constructor(context: Context) {
     fun replaceSheetHikes(hikes: List<SheetHike>) {
         synchronized(this) {
             write(sheetFile, hikes.map { HikeJson.write(it) })
-            sheetHikes = hikes
+            savedSheetHikes = hikes
+        }
+        onChange?.invoke()
+    }
+
+    @Synchronized
+    fun pendingEdits(): List<SheetEdit> = edits.filter { !it.failed }
+
+    @Synchronized
+    fun editOf(hike: SheetHike): SheetEdit? = edits.find { it.isFor(hike) }
+
+    /** Keeps a change until it is saved in the spreadsheet. The hike gets an ID, so that it is found again there. */
+    fun edit(changed: SheetHike) = changeEdits { all ->
+        val old = all.find { it.isFor(changed) }
+        val original = old?.original ?: savedSheetHikes.find { SheetEdit(it, it).isFor(changed) } ?: return@changeEdits all
+        val id = changed.hikeId ?: UUID.randomUUID().toString()
+        all.filter { it !== old } + SheetEdit(original, changed.copy(hikeId = id))
+    }
+
+    fun discardEdit(hike: SheetHike) = changeEdits { all -> all.filter { !it.isFor(hike) } }
+
+    fun retryEdit(hike: SheetHike) = changeEdits { all -> all.map { if (it.isFor(hike)) it.copy(failed = false, message = "") else it } }
+
+    fun failEdit(edit: SheetEdit, message: String, retry: Boolean) = changeEdits { all ->
+        all.map { if (it == edit) it.copy(failed = !retry, message = message) else it }
+    }
+
+    fun finishEdit(saved: SheetEdit) = changeEdits { all ->
+        savedSheetHikes = savedSheetHikes.map { if (saved.isFor(it)) saved.changed.settled() else it }
+        write(sheetFile, savedSheetHikes.map { HikeJson.write(it) })
+        all.mapNotNull { if (it.changed == saved.changed) null else if (it.isFor(saved.changed)) it.after(saved) else it }
+    }
+
+    private fun SheetEdit.isFor(hike: SheetHike): Boolean =
+        if (hike.hikeId != null) hike.hikeId == changed.hikeId || hike.hikeId == original.hikeId
+        else hike.position == original.position
+
+    private fun changeEdits(change: (List<SheetEdit>) -> List<SheetEdit>) {
+        synchronized(this) {
+            val changed = change(edits)
+            write(editFile, changed.map { HikeJson.write(it) })
+            edits = changed
         }
         onChange?.invoke()
     }
@@ -47,6 +93,7 @@ class HikeStore private constructor(context: Context) {
     fun disconnect() {
         spreadsheetId = ""
         spreadsheetName = ""
+        changeEdits { emptyList() }
         replaceSheetHikes(emptyList())
     }
 
@@ -57,7 +104,7 @@ class HikeStore private constructor(context: Context) {
 
     fun running(): Hike? = all().find { it.status == Status.RUNNING }
 
-    fun hasPending(): Boolean = all().any { it.status == Status.PENDING }
+    fun hasPending(): Boolean = all().any { it.status == Status.PENDING } || pendingEdits().isNotEmpty()
 
     fun add(hike: Hike) = change { listOf(hike) + it }
 

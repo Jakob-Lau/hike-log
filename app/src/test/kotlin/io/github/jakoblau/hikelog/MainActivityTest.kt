@@ -4,6 +4,7 @@ import android.app.AlertDialog
 import android.app.job.JobScheduler
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -68,6 +69,7 @@ class MainActivityTest {
         assertEquals(Status.FAILED, store.all().single().status)
         root.tap("Säuling")
         picture(root, "5-details")
+        listOf("Parkplatz los", "Säuling an", "steep and rocky").forEach { assertTrue("$it is visible", root.shows(it)) }
         root.tap("Upload now")
         UploadJob.uploadPending(store) { Result.Success(JSONObject()) }
         ShadowLooper.idleMainLooper()
@@ -108,6 +110,9 @@ class MainActivityTest {
         val label = descendants().first { it is TextView && it.text.toString() == caption }
         return findViewById(label.labelFor)
     }
+
+    private fun View.shows(text: String) =
+        descendants().any { it is TextView && it.text.toString() == text && it.getGlobalVisibleRect(Rect()) }
 
     private fun View.texts() = descendants().filterIsInstance<TextView>().map { it.text.toString() }.toList()
 

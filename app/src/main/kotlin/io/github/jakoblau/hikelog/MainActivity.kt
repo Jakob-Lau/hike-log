@@ -253,6 +253,7 @@ class MainActivity : Activity() {
         name.setOnEditorActionListener { _, _, _ -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); true }
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         dialog.show()
+        dialog.colorButtons()
         name.requestFocus()
     }
 
@@ -273,6 +274,8 @@ class MainActivity : Activity() {
                 store.knownMountains.any { it.equals(name, ignoreCase = true) } -> "Already in the spreadsheet. The hike is added as another column."
                 else -> "New mountain. A new sheet is created."
             }
+            hint.visibility = if (hint.text.isEmpty()) View.GONE else View.VISIBLE
+            if (name.isNotEmpty()) mountain.error = null
         }
         mountain.onInput(::updateHint)
         updateHint()
@@ -349,7 +352,6 @@ class MainActivity : Activity() {
             daysText(hike), hike.area, hike.participants,
             listOfNotNull(hike.distanceKm?.let { "${Rules.formatNumber(it)} km" }, hike.ascentM?.let { "${Rules.formatNumber(it)} m ascent" }, time).joinToString(" · "),
         ).filter { it.isNotBlank() }.forEach { content.put(label(it, 16f), 4) }
-        content.put(View(this@MainActivity), 8)
         showPoints(content, hike, null)
         if (hike.notes.isNotBlank()) content.put(label(hike.notes, 16f), 14)
 
@@ -479,7 +481,11 @@ class MainActivity : Activity() {
 
     private fun confirm(title: String, message: String, yes: String, onYes: () -> Unit) {
         AlertDialog.Builder(this).setTitle(title).setMessage(message)
-            .setPositiveButton(yes) { _, _ -> onYes() }.setNegativeButton("Cancel", null).show()
+            .setPositiveButton(yes) { _, _ -> onYes() }.setNegativeButton("Cancel", null).show().colorButtons()
+    }
+
+    private fun AlertDialog.colorButtons() {
+        listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { getButton(it).setTextColor(ui.accent) }
     }
 
     private fun statusText(hike: Hike): String = when (hike.status) {

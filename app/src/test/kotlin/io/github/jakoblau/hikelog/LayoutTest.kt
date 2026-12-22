@@ -163,6 +163,13 @@ class LayoutTest {
     }
 
     @Test
+    fun `an area that changed in the spreadsheet is not overwritten`() {
+        val second = edit("Iseler", "11.06.2003") { it.copy(area = "Tirol") }
+        save(edit("Iseler", "26.09.2021") { it.copy(area = "Tannheimer Tal") })
+        assertFalse((runCatching { Layout.changes(sheets.read(), second) }.exceptionOrNull() as SheetsException).retry)
+    }
+
+    @Test
     fun `editing goes on after the first edit was saved`() {
         val first = edit("Iseler", "26.09.2021") { it.copy(entries = it.entries.drop(1) + SheetEntry("15:00", "an")) }
         val second = first.copy(changed = first.changed.copy(entries = first.changed.entries.drop(1) + SheetEntry("16:00", "zu Hause")))

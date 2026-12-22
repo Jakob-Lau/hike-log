@@ -281,7 +281,7 @@ object Layout {
         val current = hike(sheet, column)
         val areaIsSaved = old.area == new.area || current.area == new.area
         if (sameColumn(current, new) && areaIsSaved && current.hikeId == new.hikeId) return null
-        if (!sameColumn(current, old)) {
+        if (!sameColumn(current, old) || (!areaIsSaved && current.area != old.area)) {
             throw SheetsException("This hike has been changed in the spreadsheet in the meantime. Discard your changes here and edit it again.", retry = false)
         }
         val requests = mutableListOf<JSONObject>()

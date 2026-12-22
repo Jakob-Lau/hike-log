@@ -2,9 +2,7 @@ package io.github.jakoblau.hikelog
 
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
 import java.time.LocalTime
@@ -49,20 +47,5 @@ class HikeTest {
         val hike = hike(point("07:15", "los"), point(null, "\"ß\" & more"))
             .copy(mountain = "Säuling", distanceKm = 9.55, status = Status.FAILED, message = "m")
         assertEquals(hike, HikeJson.read(JSONObject(HikeJson.write(hike).toString())))
-    }
-
-    @Test
-    fun `upload groups points by day`() {
-        val request = HikeJson.uploadRequest(hike(point("07:15", "a"), point("06:00", "b", day.plusDays(1))), "key")
-        val days = request.getJSONObject("hike").getJSONArray("days")
-        assertEquals(2, days.length())
-        assertEquals("07:15", days.getJSONObject(0).getJSONArray("points").getJSONObject(0).getString("time"))
-    }
-
-    @Test
-    fun `only deployed web app urls are accepted`() {
-        assertTrue(Rules.isWebAppUrl("https://script.google.com/macros/s/AKfy_c-b/exec"))
-        assertFalse(Rules.isWebAppUrl("https://script.google.com/macros/s/AKfy/dev"))
-        assertFalse(Rules.isWebAppUrl("https://example.com/macros/s/AKfy/exec"))
     }
 }

@@ -91,10 +91,6 @@ object Rules {
         value == floor(value) && value < 1e9 -> value.toLong().toString()
         else -> value.toString()
     }
-
-    fun isWebAppUrl(url: String): Boolean =
-        Regex("""https://script\.google\.com/(a/[^/]+/)?macros/s/[\w-]+/exec""").matches(url.trim()) ||
-            Regex("""https://script\.google\.com/a/macros/[^/]+/s/[\w-]+/exec""").matches(url.trim())
 }
 
 object HikeJson {
@@ -135,21 +131,28 @@ object HikeJson {
         },
     )
 
-    /** The request that HikeLog.gs expects, with the waypoints grouped by day. */
-    fun uploadRequest(hike: Hike, key: String): JSONObject = JSONObject()
-        .put("action", "hike").put("key", key)
-        .put("hike", JSONObject()
-            .put("id", hike.id).put("mountain", hike.mountain).put("area", hike.area).put("participants", hike.participants)
-            .put("distanceKm", hike.distanceKm ?: JSONObject.NULL)
-            .put("ascentM", hike.ascentM ?: JSONObject.NULL)
-            .put("hours", hike.hours ?: JSONObject.NULL)
-            .put("notes", hike.notes)
-            .put("days", JSONArray(hike.days().map { day ->
-                JSONObject().put("date", day.toString())
-                    .put("points", JSONArray(hike.points.filter { it.date == day }.map {
-                        JSONObject().put("time", it.time?.format(TIME) ?: JSONObject.NULL).put("text", it.text)
-                    }))
-            })))
+    fun write(hike: SheetHike): JSONObject = JSONObject()
+        .put("mountain", hike.mountain).put("area", hike.area).put("participants", hike.participants)
+        .put("date", hike.date).put("sortDate", hike.sortDate)
+        .put("distance", hike.distance).put("ascent", hike.ascent).put("duration", hike.duration)
+        .put("hikeId", hike.hikeId ?: JSONObject.NULL).put("position", hike.position)
+        .put("entries", JSONArray(hike.entries.map { JSONObject().put("time", it.time).put("text", it.text) }))
+
+    fun readSheetHike(json: JSONObject): SheetHike = SheetHike(
+        mountain = json.getString("mountain"),
+        area = json.getString("area"),
+        participants = json.getString("participants"),
+        date = json.getString("date"),
+        sortDate = json.getString("sortDate"),
+        distance = json.getString("distance"),
+        ascent = json.getString("ascent"),
+        duration = json.getString("duration"),
+        entries = json.getJSONArray("entries").let { entries ->
+            (0 until entries.length()).map(entries::getJSONObject).map { SheetEntry(it.getString("time"), it.getString("text")) }
+        },
+        hikeId = if (json.isNull("hikeId")) null else json.getString("hikeId"),
+        position = json.getString("position"),
+    )
 
     private fun JSONObject.number(name: String): Double? = if (isNull(name)) null else getDouble(name)
 }

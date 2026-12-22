@@ -44,6 +44,8 @@ android {
 }
 
 dependencies {
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
+
     testImplementation("junit:junit:4.13.2")
     // Android only ships stubs of org.json for plain unit tests.
     testImplementation("org.json:json:20240303")

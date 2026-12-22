@@ -24,9 +24,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
 
       - name: Test
-        run: |
-          node --test sheet-script/HikeLog.test.js
-          ./gradlew testDebugUnitTest
+        run: ./gradlew testDebugUnitTest
 
       - name: Build the signed APK
         env:

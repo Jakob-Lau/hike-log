@@ -9,8 +9,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
 import android.widget.TextView
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -61,25 +61,52 @@ class MainActivityTest {
         assertEquals(12.5, hike.distanceKm!!, 0.0)
         assertEquals(1, activity.getSystemService(JobScheduler::class.java).allPendingJobs.size)
 
-        store.url = "https://script.google.com/macros/s/x/exec"
-        store.key = "key"
-        assertTrue(UploadJob.uploadPending(store) { Result.Retry("offline") })
+        store.spreadsheetId = "ID"
+        assertTrue(UploadJob.uploadPending(store) { throw SheetsException("offline", retry = true) })
         assertEquals(Status.PENDING, store.all().single().status)
-        UploadJob.uploadPending(store) { Result.Rejected("The key is wrong.") }
+        assertFalse(UploadJob.uploadPending(store) { throw SheetsException("not found", retry = false) })
         assertEquals(Status.FAILED, store.all().single().status)
         root.tap("Säuling")
         picture(root, "5-details")
         listOf("Parkplatz los", "Säuling an", "steep and rocky").forEach { assertTrue("$it is visible", root.shows(it)) }
         root.tap("Upload now")
-        UploadJob.uploadPending(store) { Result.Success(JSONObject()) }
+        UploadJob.uploadPending(store) {}
         ShadowLooper.idleMainLooper()
         assertTrue(root.texts().contains("Saved in the spreadsheet"))
 
         root.tap("Back")
+        store.replaceSheetHikes(listOf(sheetHike("Säuling", hike.id), sheetHike("Iseler", null)))
+        ShadowLooper.idleMainLooper()
+        assertEquals("an uploaded hike is not listed twice", 1, root.texts().count { it == "Säuling" })
+        root.tap("Iseler")
+        listOf("26 Sep 2021", "10,33 km · 661 m ascent · 5 h", "Bahnfahrt").forEach { assertTrue("$it is visible", root.shows(it)) }
+        picture(root, "7-spreadsheet-hike")
+        root.tap("Back")
         root.tap("Settings")
         picture(root, "6-settings")
         controller.pause().stop().destroy()
+        store.delete(hike.id)
+        store.disconnect()
     }
+
+    @Test
+    @Config(qualifiers = "+night")
+    fun `shows hikes in the dark theme`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val root = controller.get().window.decorView
+        val store = HikeStore.get(controller.get())
+        store.replaceSheetHikes(listOf(sheetHike("Iseler", null), sheetHike("Säuling", null)))
+        picture(root, "8-dark-list")
+        root.tap("Iseler")
+        picture(root, "9-dark-hike")
+        controller.pause().stop().destroy()
+        store.disconnect()
+    }
+
+    private fun sheetHike(mountain: String, hikeId: String?) = SheetHike(
+        mountain, "Allgäu", "Lisa, Agnes", "26.09.2021", "2021-09-26", "10,33", "661", "5",
+        listOf(SheetEntry("09:00", "Bahnfahrt"), SheetEntry("", "nice weather")), hikeId, "$mountain:2",
+    )
 
     private fun recordPoint(root: View, name: String, quickWord: String) {
         root.tap("Waypoint now")

@@ -22,9 +22,6 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      - name: Test the sheet script
-        run: node --test sheet-script/HikeLog.test.js
-
       - name: Build and test the app
         run: ./gradlew assembleDebug testDebugUnitTest
 

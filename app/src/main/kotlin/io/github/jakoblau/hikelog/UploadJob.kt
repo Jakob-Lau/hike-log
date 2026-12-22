@@ -12,7 +12,11 @@ import kotlin.concurrent.thread
 class UploadJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         thread {
-            val retry = uploadPending(HikeStore.get(this))
+            val store = HikeStore.get(this)
+            val api = GoogleAccess.api(this, store)
+            val retry = uploadPending(store, api::save)
+            // The new hikes are part of the list from the spreadsheet from now on. If this fails, the next start catches up.
+            if (!retry && store.isConnected) runCatching { store.replaceSheetHikes(Layout.hikes(api.read())) }
             jobFinished(params, retry)
         }
         return true
@@ -34,23 +38,17 @@ class UploadJob : JobService() {
 
         /** Returns true if something has to be tried again later. */
         @Synchronized
-        fun uploadPending(
-            store: HikeStore,
-            send: (Hike) -> Result = { SheetClient.send(store.url, HikeJson.uploadRequest(it, store.key)) },
-        ): Boolean {
+        fun uploadPending(store: HikeStore, save: (Hike) -> Unit): Boolean {
             if (!store.isConnected) return false
             var retry = false
             // Oldest first, so that the spreadsheet keeps the order of the hikes.
             store.all().filter { it.status == Status.PENDING }.reversed().forEach { hike ->
-                when (val result = send(hike)) {
-                    is Result.Success -> store.update(hike.id) {
-                        it.copy(status = Status.UPLOADED, message = result.answer.optString("warning"))
-                    }
-                    is Result.Retry -> {
-                        retry = true
-                        store.update(hike.id) { it.copy(message = result.reason) }
-                    }
-                    is Result.Rejected -> store.update(hike.id) { it.copy(status = Status.FAILED, message = result.reason) }
+                try {
+                    save(hike)
+                    store.update(hike.id) { it.copy(status = Status.UPLOADED, message = "") }
+                } catch (e: SheetsException) {
+                    retry = retry || e.retry
+                    store.update(hike.id) { it.copy(status = if (e.retry) Status.PENDING else Status.FAILED, message = e.message ?: "") }
                 }
             }
             return retry

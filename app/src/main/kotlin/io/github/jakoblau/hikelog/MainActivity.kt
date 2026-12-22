@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.graphics.Insets
 import android.os.Build
 import android.os.Bundle
@@ -23,7 +25,10 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
-import org.json.JSONObject
+import com.google.android.gms.auth.api.identity.AuthorizationResult
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import java.io.IOException
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -38,6 +43,7 @@ class MainActivity : Activity() {
         data class Recording(val id: String) : Screen()
         data class Finishing(val id: String) : Screen()
         data class Details(val id: String) : Screen()
+        data class SheetDetails(val position: String) : Screen()
     }
 
     private lateinit var ui: Ui
@@ -45,6 +51,12 @@ class MainActivity : Activity() {
     private lateinit var root: LinearLayout
     private var screen: Screen = Screen.List
     private var saveForm: (() -> Unit)? = null
+
+    /** What the settings say about the connection to the spreadsheet. */
+    private var connectionMessage = ""
+    private var connectionFailed = false
+    private var update: AppUpdate.Release? = null
+    private var updateMessage = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,15 +69,25 @@ class MainActivity : Activity() {
         store.running()?.let { screen = Screen.Recording(it.id) }
         render()
         if (store.hasPending()) UploadJob.schedule(this)
+        if (savedInstanceState == null) onInstallResult(intent)
+        lookForUpdate()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        onInstallResult(intent)
     }
 
     override fun onStart() {
         super.onStart()
         store.onChange = {
-            runOnUiThread { if (screen is Screen.List || screen is Screen.Details) render() }
+            runOnUiThread { if (showsStoredHikes()) render() }
         }
-        if (screen is Screen.List || screen is Screen.Details) render()
+        if (showsStoredHikes()) render()
+        if (store.isConnected) loadSheetHikes()
     }
+
+    private fun showsStoredHikes() = screen !is Screen.Recording && screen !is Screen.Finishing
 
     override fun onStop() {
         store.onChange = null
@@ -93,7 +115,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         when (val s = screen) {
             is Screen.Finishing -> open(Screen.Recording(s.id))
-            is Screen.Details, Screen.Settings -> open(Screen.List)
+            is Screen.Details, is Screen.SheetDetails, Screen.Settings -> open(Screen.List)
             else -> super.onBackPressed()
         }
     }
@@ -113,6 +135,7 @@ class MainActivity : Activity() {
             is Screen.Recording -> store.find(s.id)?.let(::showRecording) ?: open(Screen.List)
             is Screen.Finishing -> store.find(s.id)?.let(::showFinishing) ?: open(Screen.List)
             is Screen.Details -> store.find(s.id)?.let(::showDetails) ?: open(Screen.List)
+            is Screen.SheetDetails -> store.sheetHikes.find { it.position == s.position }?.let(::showSheetDetails) ?: open(Screen.List)
         }
         root.requestApplyInsets()
     }
@@ -122,21 +145,36 @@ class MainActivity : Activity() {
     private fun showList() = with(ui) {
         header("Hike Log", "Settings") { open(Screen.Settings) }
         val content = scrollArea()
-        if (!store.isConnected) {
-            content.put(card { open(Screen.Settings) }, 4).apply {
-                put(label("Not connected to a spreadsheet yet", bold = true))
-                put(label("You can already record hikes. They are uploaded once the connection is set up. Tap to set it up.", 14f, muted), 4)
+        update?.let { release ->
+            content.put(card { installUpdate(release) }, 4).apply {
+                put(label("Version ${release.version} is available", bold = true))
+                put(label(updateMessage.ifEmpty { "Tap to download and install it. Your hikes are kept." }, 14f, muted), 4)
             }
         }
-        val all = store.all()
-        if (all.isEmpty()) {
+        if (!store.isConnected) {
+            content.put(card { open(Screen.Settings) }, if (update == null) 4 else 10).apply {
+                put(label("Not connected to a spreadsheet yet", bold = true))
+                put(label("Sign in with Google to see your existing hikes and save new ones. You can already record hikes without it. Tap to connect.", 14f, muted), 4)
+            }
+        }
+        // Hikes that have arrived in the spreadsheet are shown from there.
+        val inSheet = store.sheetHikes.mapNotNull { it.hikeId }.toSet()
+        val local = store.all().filter { it.status != Status.UPLOADED || it.id !in inSheet }
+        if (local.isEmpty() && store.sheetHikes.isEmpty()) {
             content.put(label("Your hikes appear here.", 16f, muted), 24)
         }
-        all.forEach { hike ->
+        local.forEach { hike ->
             content.put(card { open(if (hike.status == Status.RUNNING) Screen.Recording(hike.id) else Screen.Details(hike.id)) }, 10).apply {
                 put(label(hike.title(), 18f, bold = true))
                 put(label("${daysText(hike)} · ${countText(hike)}", 14f, muted), 2)
                 put(label(statusText(hike), 14f, if (hike.status == Status.FAILED) warning else accent), 6)
+            }
+        }
+        if (store.sheetHikes.isNotEmpty()) content.put(label("In the spreadsheet (${store.sheetHikes.size})", 14f, muted), 20)
+        store.sheetHikes.forEach { hike ->
+            content.put(card { open(Screen.SheetDetails(hike.position)) }, 10).apply {
+                put(label(hike.mountain, 18f, bold = true))
+                put(label(listOf(sheetDateText(hike), hike.area).filter { it.isNotEmpty() }.joinToString(" · "), 14f, muted), 2)
             }
         }
         footer().put(button("Start a new hike", height = 60, size = 18f) { startHike() })
@@ -185,14 +223,19 @@ class MainActivity : Activity() {
         hike.points.forEach { p ->
             if (severalDays && p.date != day) target.put(label(dateText(p.date), 14f, accent, bold = true), 14)
             day = p.date
-            val row = target.put(row(), 6)
-            row.background = card().background
-            row.setPadding(dp(14), dp(12), dp(14), dp(12))
-            row.minimumHeight = dp(52)
-            row.put(label(p.timeText(), 16f, accent, bold = true)).minWidth = dp(88)
-            row.put(label(p.text.ifBlank { "unnamed" }, 16f, if (p.text.isBlank()) muted else text), 8, 1f)
+            val row = showEntry(target, p.timeText(), p.text.ifBlank { "unnamed" }, named = p.text.isNotBlank())
             if (onClick != null) row.setOnClickListener { onClick(p) }
         }
+    }
+
+    private fun showEntry(target: LinearLayout, time: String, content: String, named: Boolean = true): LinearLayout = with(ui) {
+        val row = target.put(row(), 6)
+        row.background = card().background
+        row.setPadding(dp(14), dp(12), dp(14), dp(12))
+        row.minimumHeight = dp(52)
+        if (time.isNotEmpty()) row.put(label(time, 16f, accent, bold = true)).minWidth = dp(64)
+        row.put(label(content, 16f, if (named) text else muted), if (time.isEmpty()) 0 else 8, 1f)
+        row
     }
 
     private fun editPoint(id: String, initial: Waypoint, isNew: Boolean = false, unsaved: Boolean = false) = with(ui) {
@@ -376,58 +419,151 @@ class MainActivity : Activity() {
         }, if (row.childCount > 0) 8 else 0, 1f)
     }
 
+    private fun showSheetDetails(hike: SheetHike): Unit = with(ui) {
+        header(hike.mountain, "Back") { open(Screen.List) }
+        val content = scrollArea()
+        fun unit(value: String, unit: String) = if (Rules.parseNumber(value) != null) "$value $unit" else value
+        listOf(
+            sheetDateText(hike), hike.area, hike.participants,
+            listOf(unit(hike.distance, "km"), unit(hike.ascent, "m ascent"), unit(hike.duration, "h")).filter { it.isNotEmpty() }.joinToString(" · "),
+        ).filter { it.isNotEmpty() }.forEach { content.put(label(it, 16f), 4) }
+        hike.entries.forEach { showEntry(content, it.time, it.text) }
+    }
+
     // ---------- Settings ----------
 
     private fun showSettings(): Unit = with(ui) {
         header("Settings", "Back") { open(Screen.List) }
         val content = scrollArea()
-        content.put(label("You get the URL and the key when you set up the script in your spreadsheet.", 15f, muted), 4)
-        val type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        val url = labelled(content, "Web app URL", field(type or InputType.TYPE_TEXT_VARIATION_URI), store.url)
-        val key = labelled(content, "Key", field(type), store.key)
-        val message = content.put(label("", 15f), 16)
-        message.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        content.put(label("Spreadsheet", 14f, muted), 4)
+        content.put(label(if (store.isConnected) store.spreadsheetName.ifEmpty { "Connected" } else "Not connected", 20f, bold = true), 2)
+        content.put(label("Sign in with Google and choose the spreadsheet for your hikes. The app can only open the file that you choose.", 15f, muted), 8)
+        if (connectionMessage.isNotEmpty()) {
+            content.put(label(connectionMessage, 15f, if (connectionFailed) warning else accent), 16)
+                .accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        content.put(label("Version ${AppUpdate.installedVersion(this@MainActivity)}", 14f, muted), 32)
+        val footer = footer()
+        footer.put(button(if (store.isConnected) "Choose another spreadsheet" else "Sign in and choose spreadsheet", height = 60) { chooseSpreadsheet() })
+        if (store.isConnected) {
+            val row = footer.put(row(), 8)
+            row.put(button("Reload hikes", filled = false) { loadSheetHikes() }, weight = 1f)
+            row.put(button("Disconnect", filled = false) {
+                confirm("Disconnect the spreadsheet?", "Your hikes stay in the spreadsheet. Hikes that are only on this phone stay here.", "Disconnect") {
+                    connectionMessage = ""
+                    store.disconnect()
+                    render()
+                }
+            }, 8, 1f)
+        }
+    }
 
-        footer().put(button("Save and test connection", height = 60) {
-            val newUrl = url.text.toString().trim()
-            val newKey = key.text.toString().trim()
-            if (!Rules.isWebAppUrl(newUrl)) {
-                url.error = "The URL starts with https://script.google.com/macros/s/ and ends with /exec"
-                url.requestFocus()
-                return@button
+    private fun chooseSpreadsheet() {
+        showConnection("Opening Google …")
+        Identity.getAuthorizationClient(this).authorize(GoogleAccess.pickerRequest())
+            .addOnSuccessListener(this) { result ->
+                val pendingIntent = result.pendingIntent
+                if (pendingIntent == null) onSpreadsheetChosen(result)
+                else startIntentSenderForResult(pendingIntent.intentSender, CHOOSE_SPREADSHEET, null, 0, 0, 0)
             }
-            if (newKey.isEmpty()) {
-                key.error = "Enter the key"
-                key.requestFocus()
-                return@button
-            }
-            store.url = newUrl
-            store.key = newKey
-            message.setTextColor(muted)
-            message.text = "Testing the connection …"
-            thread {
-                val result = SheetClient.send(newUrl, JSONObject().put("action", "info").put("key", newKey))
-                if (result is Result.Success) {
-                    fun names(k: String) = result.answer.optJSONArray(k)?.let { l -> (0 until l.length()).map(l::getString) } ?: emptyList()
-                    store.knownMountains = names("mountains")
-                    store.knownAreas = names("areas")
+            .addOnFailureListener(this) { showConnection(GoogleAccess.explain(it), failed = true) }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != CHOOSE_SPREADSHEET) return
+        try {
+            onSpreadsheetChosen(Identity.getAuthorizationClient(this).getAuthorizationResultFromIntent(data))
+        } catch (e: ApiException) {
+            showConnection(GoogleAccess.explain(e), failed = true)
+        }
+    }
+
+    private fun onSpreadsheetChosen(result: AuthorizationResult) {
+        val id = result.tokenResponseParams?.getString(GoogleAccess.PICKED_FILES)?.split(',')?.firstOrNull { it.isNotBlank() }
+        if (id == null) {
+            showConnection("No spreadsheet was chosen.", failed = true)
+            return
+        }
+        if (id != store.spreadsheetId) store.disconnect()
+        store.spreadsheetId = id
+        loadSheetHikes()
+        store.all().filter { it.status == Status.FAILED }.forEach { hike ->
+            store.update(hike.id) { it.copy(status = Status.PENDING, message = "") }
+        }
+        if (store.hasPending()) UploadJob.schedule(this)
+    }
+
+    private fun loadSheetHikes() {
+        val id = store.spreadsheetId
+        val api = GoogleAccess.api(this, store)
+        showConnection("Loading hikes …")
+        thread {
+            val (message, failed) = try {
+                val spreadsheet = api.read()
+                val hikes = Layout.hikes(spreadsheet)
+                if (store.spreadsheetId == id) {
+                    store.spreadsheetName = spreadsheet.title
+                    store.replaceSheetHikes(hikes)
                 }
-                runOnUiThread {
-                    when (result) {
-                        is Result.Success -> {
-                            message.setTextColor(accent)
-                            message.text = "Connected to “${result.answer.optString("spreadsheet")}”."
-                            store.all().filter { it.status == Status.FAILED }.forEach { hike ->
-                                store.update(hike.id) { it.copy(status = Status.PENDING, message = "") }
-                            }
-                            if (store.hasPending()) UploadJob.schedule(this@MainActivity)
-                        }
-                        is Result.Retry -> { message.setTextColor(warning); message.text = result.reason }
-                        is Result.Rejected -> { message.setTextColor(warning); message.text = result.reason }
-                    }
-                }
+                if (spreadsheet.template == null) "The sheet \"${Layout.TEMPLATE}\" is missing, so new mountains can't be saved." to true
+                else "${hikes.size} hikes loaded." to false
+            } catch (e: SheetsException) {
+                (e.message ?: "") to true
             }
-        })
+            runOnUiThread { showConnection(message, failed) }
+        }
+    }
+
+    private fun showConnection(message: String, failed: Boolean = false) {
+        connectionMessage = message
+        connectionFailed = failed
+        if (screen is Screen.Settings) render()
+    }
+
+    // ---------- Updates ----------
+
+    private fun lookForUpdate() {
+        thread {
+            // Without a connection the next start tries again.
+            val found = runCatching { AppUpdate.find(AppUpdate.installedVersion(this)) }.getOrNull() ?: return@thread
+            runOnUiThread {
+                update = found
+                if (screen is Screen.List) render()
+            }
+        }
+    }
+
+    private fun installUpdate(release: AppUpdate.Release) {
+        if (updateMessage == DOWNLOADING) return
+        showUpdate(DOWNLOADING)
+        thread {
+            try {
+                AppUpdate.install(this, release)
+            } catch (e: IOException) {
+                runOnUiThread { showUpdate("The download failed. Tap to try again.") }
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun onInstallResult(intent: Intent) {
+        if (intent.action != AppUpdate.INSTALL_RESULT) return
+        when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                showUpdate("")
+                intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)?.let(::startActivity)
+            }
+            PackageInstaller.STATUS_SUCCESS -> Unit
+            PackageInstaller.STATUS_FAILURE_ABORTED -> showUpdate("The update was cancelled. Tap to try again.")
+            else -> showUpdate("The update failed: ${intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)}")
+        }
+    }
+
+    private fun showUpdate(message: String) {
+        updateMessage = message
+        if (screen is Screen.List) render()
     }
 
     // ---------- Shared parts ----------
@@ -497,11 +633,16 @@ class MainActivity : Activity() {
 
     private fun countText(hike: Hike) = hike.points.count { it.time != null }.let { if (it == 1) "1 waypoint" else "$it waypoints" }
     private fun dateText(d: LocalDate): String = d.format(DATE)
+    private fun sheetDateText(hike: SheetHike): String =
+        if (SINGLE_DAY.matches(hike.date) && hike.sortDate.isNotEmpty()) dateText(LocalDate.parse(hike.sortDate)) else hike.date
     private fun daysText(hike: Hike): String = hike.days().let { t ->
         if (t.size == 1) dateText(t.first()) else "${dateText(t.first())} to ${dateText(t.last())}"
     }
 
     private companion object {
+        const val CHOOSE_SPREADSHEET = 1
+        const val DOWNLOADING = "Downloading …"
+        val SINGLE_DAY = Regex("""\d{1,2}\.\d{1,2}\.\d{2,4}""")
         val DATE: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy", Locale.ENGLISH)
         // German, because these words end up in a German spreadsheet.
         val QUICK_WORDS = listOf("los", "an", "ab", "Abzweig", "Gipfel", "Hütte", "Pause", "Parkplatz", "Auto an")

@@ -4,26 +4,18 @@ Android app that records waypoints with their times during a hike and saves the 
 
 - One tap saves the time immediately. The name can follow later, and every entry can be edited.
 - Everything is stored on the phone first, so no connection is needed on the way.
-- Finished hikes are uploaded in the background as soon as there is a connection.
+- Finished hikes are saved to the spreadsheet in the background as soon as there is a connection.
+- Hikes that are already in the spreadsheet are shown in the app, also without a connection.
 
-## Set up the spreadsheet
+## Install the app
 
-The app talks to a small script inside your spreadsheet. Try it with a copy of the spreadsheet first. An Excel file has to be converted with **File > Save as Google Sheets**, because only Google Sheets can run scripts.
+Open the latest [release](https://github.com/Jakob-Lau/hike-log/releases/latest) on the phone, download `hike-log.apk` and open it. From version 1.1.0 on, the app tells you about new releases and installs them after a tap. Updates keep the recorded hikes.
 
-1. Open the spreadsheet on a computer and choose **Extensions > Apps Script**.
-2. Add a script file named `HikeLog`, paste the content of [`sheet-script/HikeLog.gs`](sheet-script/HikeLog.gs) and save. Leave existing scripts as they are.
-3. Select the function `setUpHikeLog`, click **Run** and allow access. Google warns that it hasn't verified the script; you can continue through **Advanced**.
-4. Copy the key from the execution log.
-5. Choose **Deploy > New deployment**, type **Web app**, execute as **Me**, access **Anyone**. Copy the URL that ends with `/exec`.
-6. Enter the URL and the key in the app under **Settings** and tap **Save and test connection**.
+## Connect a spreadsheet
 
-The app doesn't sign in to Google, which is why access has to be open to anyone. Requests without the key are rejected, so keep the URL and the key private.
+Open **Settings** in the app, sign in with Google and choose the spreadsheet. The app can only open the file that you choose. The file has to be a Google Sheets spreadsheet, not an Excel file.
 
-After changing the script, choose **Deploy > Manage deployments > Edit** and select **New version**. The URL stays the same.
-
-### Expected layout
-
-The spreadsheet needs a sheet `Template` and an overview `Übersicht`. Both names can be changed at the top of the script.
+The spreadsheet needs one sheet per mountain and a sheet named `Template`:
 
 | Case | Result |
 | --- | --- |
@@ -31,20 +23,27 @@ The spreadsheet needs a sheet `Template` and an overview `Übersicht`. Both name
 | Known mountain | The next free column of its sheet, with time and text in one cell |
 | Several days | A blank row between days, a date such as `14. - 16.09.2023` and a duration such as `3 d` |
 
-Existing hikes are not overwritten. The script also appends a row to the overview. If you already have a function that updates the overview, enter its name as `UPDATE_FUNCTION`; it then runs after every hike instead.
+Existing hikes are not overwritten. The app does not change the overview sheet `Übersicht`.
 
-## Install the app
+## Google Cloud project
 
-Open the latest [release](https://github.com/Jakob-Lau/hike-log/releases/latest) on the phone, download `hike-log.apk` and open it. New versions install over the old one and keep the recorded hikes.
+Google only lets registered apps sign in, so the app needs a Google Cloud project once:
+
+1. Create a project and enable the **Google Sheets API** and the **Google Picker API**.
+2. Set up the **Google Auth Platform** with the audience **External**.
+3. Under **Clients**, create a client of type **Android** with the package name `io.github.jakoblau.hikelog` and the SHA-1 fingerprint `FB:C0:A2:DD:9D:47:23:C8:57:2F:44:AD:2D:D8:03:2F:44:62:C3:D4`. No key has to be added to the app.
+4. Under **Branding**, add the authorized domain `github.com`, the home page `https://github.com/Jakob-Lau/hike-log` and the privacy policy `https://github.com/Jakob-Lau/hike-log/blob/main/PRIVACY.md`.
+5. Under **Audience**, publish the app. While it is in testing, only listed test users can sign in, and they have to do so again every seven days.
 
 ## Development
 
-The app is written in Kotlin without runtime libraries. It needs JDK 21 and the Android SDK.
+The app is written in Kotlin. It needs JDK 21 and the Android SDK.
 
 ```sh
-./gradlew testDebugUnitTest assembleDebug
-node --test sheet-script/HikeLog.test.js
+./gradlew assembleDebug testDebugUnitTest
 ```
+
+Google sign-in only works in builds with the release signature.
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org), for example `feat: add altitude to waypoints`.
 

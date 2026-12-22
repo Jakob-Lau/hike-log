@@ -10,7 +10,6 @@ import android.graphics.Canvas
 import android.graphics.Rect
 import android.location.Location
 import android.location.LocationManager
-import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -204,7 +203,13 @@ class MainActivityTest {
         val store = HikeStore.get(controller.get())
         controller.get().window.decorView.tap("Start a new hike")
         assertEquals("No waypoints yet", text())
-        if (Build.VERSION.SDK_INT >= 36) assertTrue("can become a live update", shown().hasPromotableCharacteristics())
+        // What Android documents for live updates. Its own check still follows older rules in the first version of SDK 36.
+        val extras = shown().extras
+        assertTrue(extras.getBoolean("android.requestPromotedOngoing"))
+        assertTrue(shown().flags and Notification.FLAG_ONGOING_EVENT != 0)
+        assertEquals("Hike in progress", extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        assertEquals(Notification.BigTextStyle::class.java.name, extras.getString(Notification.EXTRA_TEMPLATE))
+        assertFalse("live updates must not have their own color", extras.getBoolean(Notification.EXTRA_COLORIZED))
         controller.pause().stop()
 
         // The phone is locked now. The button starts the service.

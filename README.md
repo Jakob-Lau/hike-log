@@ -35,7 +35,7 @@ Existing hikes are not overwritten. The script also appends a row to the overvie
 
 ## Install the app
 
-Every merge to `main` builds a signed APK. Open the latest successful run under **Actions**, download the artifact `hike-log-apk`, unzip it and open the APK on the phone. New versions install over the old one and keep the recorded hikes.
+Open the latest [release](https://github.com/Jakob-Lau/hike-log/releases/latest) on the phone, download `hike-log.apk` and open it. New versions install over the old one and keep the recorded hikes.
 
 ## Development
 
@@ -47,5 +47,7 @@ node --test sheet-script/HikeLog.test.js
 ```
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org), for example `feat: add altitude to waypoints`.
+
+Merges to `main` and pull requests only build and test the app. Publishing a GitHub release with a tag such as `v1.0.0` builds the signed APK and attaches it to the release.
 
 The release build needs two repository secrets: `SIGNING_KEYSTORE_BASE64`, a base64-encoded keystore with the alias `hike-log`, and `SIGNING_PASSWORD`, its password.

@@ -156,8 +156,8 @@ class MainActivityTest {
         root.tap("Waypoint now")
         closeDialog()
         root.tap("Map")
+        // Starts with the first waypoint that has no position, which is the second one here.
         root.tap("Set positions")
-        root.tap("›")
         val map = root.descendants().filterIsInstance<MapView>().single()
         map.moveTo(GeoPoint(47.51, 10.43))
         root.tap("Set to the cross")

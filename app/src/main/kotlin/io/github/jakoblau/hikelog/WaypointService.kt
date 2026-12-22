@@ -57,6 +57,7 @@ class WaypointService : Service() {
         try {
             startForeground(HikeNotification.ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
         } catch (e: SecurityException) {
+            if (Build.VERSION.SDK_INT < 34) throw e
             // Android 14 and later refuse this type without access to the location.
             startForeground(HikeNotification.ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE)
         }

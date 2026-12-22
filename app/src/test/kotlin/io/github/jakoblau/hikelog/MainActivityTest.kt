@@ -1,0 +1,127 @@
+package io.github.jakoblau.hikelog
+
+import android.app.AlertDialog
+import android.app.job.JobScheduler
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.view.View
+import android.view.ViewGroup
+import android.widget.EditText
+import android.widget.TextView
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
+import org.robolectric.shadows.ShadowLooper
+import java.io.File
+
+/** Walks through a whole hike in the real interface and keeps a picture of every screen. */
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp-xhdpi")
+class MainActivityTest {
+    @Test
+    fun `records, finishes and uploads a hike`() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val activity = controller.get()
+        val root = activity.window.decorView
+        val store = HikeStore.get(activity)
+        picture(root, "1-list")
+
+        root.tap("Start a new hike")
+        recordPoint(root, "Parkplatz", quickWord = "los")
+        recordPoint(root, "Säuling", quickWord = "an")
+        assertEquals(listOf("Parkplatz los", "Säuling an"), store.running()!!.points.map { it.text })
+        root.tap("Remark")
+        dialogView().descendants().filterIsInstance<EditText>().single().setText("steep and rocky")
+        closeDialog()
+        picture(root, "3-recording")
+
+        root.tap("Finish")
+        root.tap("Finish and upload")
+        assertNotNull("a hike needs a mountain", store.running())
+        root.field("Mountain").setText("Säuling")
+        root.field("Distance in km").setText("12,5")
+        picture(root, "4-finishing")
+        root.tap("Back")
+        root.tap("Finish")
+        assertEquals("input survives going back", "Säuling", root.field("Mountain").text.toString())
+        root.tap("Finish and upload")
+
+        val hike = store.all().single()
+        assertEquals(Status.PENDING, hike.status)
+        assertEquals(12.5, hike.distanceKm!!, 0.0)
+        assertEquals(1, activity.getSystemService(JobScheduler::class.java).allPendingJobs.size)
+
+        store.url = "https://script.google.com/macros/s/x/exec"
+        store.key = "key"
+        assertTrue(UploadJob.uploadPending(store) { Result.Retry("offline") })
+        assertEquals(Status.PENDING, store.all().single().status)
+        UploadJob.uploadPending(store) { Result.Rejected("The key is wrong.") }
+        assertEquals(Status.FAILED, store.all().single().status)
+        root.tap("Säuling")
+        picture(root, "5-details")
+        root.tap("Upload now")
+        UploadJob.uploadPending(store) { Result.Success(JSONObject()) }
+        ShadowLooper.idleMainLooper()
+        assertTrue(root.texts().contains("Saved in the spreadsheet"))
+
+        root.tap("Back")
+        root.tap("Settings")
+        picture(root, "6-settings")
+        controller.pause().stop().destroy()
+    }
+
+    private fun recordPoint(root: View, name: String, quickWord: String) {
+        root.tap("Waypoint now")
+        dialogView().descendants().filterIsInstance<EditText>().single().setText(name)
+        dialogView().tap(quickWord)
+        picture(dialogView(), "2-dialog")
+        closeDialog()
+    }
+
+    private fun dialogView() = ShadowDialog.getLatestDialog().window!!.decorView
+
+    private fun closeDialog() {
+        (ShadowDialog.getLatestDialog() as AlertDialog).getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        ShadowLooper.idleMainLooper()
+    }
+
+    private fun View.tap(text: String) {
+        ShadowLooper.idleMainLooper()
+        var view: View? = descendants().firstOrNull { it is TextView && it.text.toString() == text }
+            ?: throw AssertionError("\"$text\" is not on the screen: ${texts()}")
+        while (view != null && !view.hasOnClickListeners()) view = view.parent as? View
+        view!!.performClick()
+        ShadowLooper.idleMainLooper()
+    }
+
+    /** The input field that belongs to a caption. */
+    private fun View.field(caption: String): EditText {
+        val label = descendants().first { it is TextView && it.text.toString() == caption }
+        return findViewById(label.labelFor)
+    }
+
+    private fun View.texts() = descendants().filterIsInstance<TextView>().map { it.text.toString() }.toList()
+
+    private fun View.descendants(): Sequence<View> = sequence {
+        yield(this@descendants)
+        if (this@descendants is ViewGroup) for (i in 0 until childCount) yieldAll(getChildAt(i).descendants())
+    }
+
+    private fun picture(view: View, name: String) {
+        ShadowLooper.idleMainLooper()
+        assertTrue("$name has no size", view.width > 0 && view.height > 0)
+        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        view.draw(Canvas(bitmap))
+        val file = File("build/screenshots/$name.png").apply { parentFile!!.mkdirs() }
+        file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+}

@@ -2,12 +2,15 @@ package io.github.jakoblau.hikelog
 
 import android.Manifest
 import android.app.AlertDialog
+import android.app.Notification
+import android.app.NotificationManager
 import android.app.job.JobScheduler
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
 import android.location.Location
 import android.location.LocationManager
+import android.os.Build
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -16,6 +19,7 @@ import android.widget.TextView
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -27,6 +31,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowLooper
+import org.robolectric.shadows.ShadowSystemClock
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -134,6 +139,8 @@ class MainActivityTest {
 
         root.tap("Start a new hike")
         root.tap("Waypoint now")
+        val locating = Robolectric.buildService(WaypointService::class.java, shadowOf(application).nextStartedService).create().startCommand(0, 1)
+        ShadowLooper.idleMainLooper()
         assertTrue(dialogView().texts().any { it.startsWith("Getting the position") })
         gps.simulateLocation(location(47.5, 10.4, accuracy = 40f))
         // The app asks for at most one position per second.
@@ -143,6 +150,8 @@ class MainActivityTest {
         assertTrue(dialogView().texts().contains("Position: 47.50123, 10.41234"))
         closeDialog()
         assertEquals(GeoPoint(47.50123, 10.41234), store.running()!!.points.single().position)
+        assertTrue("GPS is off again", shadowOf(locating.get()).isStoppedBySelf)
+        locating.destroy()
 
         root.tap("Waypoint now")
         closeDialog()
@@ -177,6 +186,52 @@ class MainActivityTest {
         assertEquals(1, store.pendingEdits().single().changed.entries.count { it.position != null })
         second.pause().stop().destroy()
         store.disconnect()
+    }
+
+    @Test
+    fun `sets a waypoint from the lock screen`() {
+        val application = RuntimeEnvironment.getApplication()
+        shadowOf(application).grantPermissions(
+            Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.POST_NOTIFICATIONS,
+        )
+        val gps = shadowOf(application.getSystemService(LocationManager::class.java))
+        gps.setProviderEnabled(LocationManager.GPS_PROVIDER, true)
+        val notifications = shadowOf(application.getSystemService(NotificationManager::class.java))
+        fun shown() = notifications.getNotification(HikeNotification.ID)
+        fun text() = shown().extras.getCharSequence(Notification.EXTRA_TEXT).toString()
+
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val store = HikeStore.get(controller.get())
+        controller.get().window.decorView.tap("Start a new hike")
+        assertEquals("No waypoints yet", text())
+        if (Build.VERSION.SDK_INT >= 36) assertTrue("can become a live update", shown().hasPromotableCharacteristics())
+        controller.pause().stop()
+
+        // The phone is locked now. The button starts the service.
+        val button = shadowOf(shown().actions.single().actionIntent)
+        assertTrue(button.isForegroundService)
+        val service = Robolectric.buildService(WaypointService::class.java, button.savedIntent).create().startCommand(0, 1)
+        assertTrue(text(), text().endsWith("getting the position …"))
+        service.startCommand(0, 2)
+        assertEquals("a double tap counts once", 1, store.running()!!.points.size)
+        gps.simulateLocation(location(47.50123, 10.41234, accuracy = 8f))
+        ShadowLooper.idleMainLooper()
+        assertEquals(GeoPoint(47.50123, 10.41234), store.running()!!.points.single().position)
+        assertTrue(text(), text().endsWith("position saved"))
+        assertTrue(shadowOf(service.get()).isStoppedBySelf)
+
+        // Without a signal, it gives up and leaves the waypoint without a position.
+        ShadowSystemClock.advanceBy(10, TimeUnit.SECONDS)
+        service.startCommand(0, 3)
+        ShadowLooper.idleMainLooper(125, TimeUnit.SECONDS)
+        assertEquals(listOf(true, false), store.running()!!.points.map { it.position != null })
+        assertTrue(text(), text().endsWith("no position"))
+
+        store.delete(store.running()!!.id)
+        HikeNotification.update(application)
+        assertNull(shown())
+        service.destroy()
+        controller.destroy()
     }
 
     private fun location(latitude: Double, longitude: Double, accuracy: Float) = Location(LocationManager.GPS_PROVIDER).also {

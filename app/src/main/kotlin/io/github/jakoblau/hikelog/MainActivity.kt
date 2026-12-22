@@ -7,6 +7,7 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.graphics.Insets
 import android.location.Geocoder
 import android.net.Uri
@@ -68,11 +69,9 @@ class MainActivity : Activity() {
     /** The hike on the editing screen, before it is saved. */
     private var draft: SheetHike? = null
 
-    private lateinit var locator: Locator
-    private var isStarted = false
 
-    /** Set if the user asked for the location access, as opposed to the start of a hike. */
-    private var askedForLocation = false
+    /** Set if the user tapped a card to allow something, as opposed to the start of a hike. */
+    private var askedForAccess = false
 
     /** Refreshes the position in the open waypoint dialog. */
     private var showPosition: () -> Unit = {}
@@ -87,11 +86,6 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
         store = HikeStore.get(this)
-        locator = Locator(this) { hikeId, pointId, position ->
-            store.update(hikeId) { hike -> hike.copy(points = hike.points.map { if (it.id == pointId) it.copy(position = position) else it }) }
-            if (screen is Screen.Recording) render()
-        }
-        locator.onChange = { showPosition() }
         root = ui.column()
         root.setBackgroundColor(getColor(R.color.background))
         root.setOnApplyWindowInsetsListener { v, i -> applyInsets(v, i) }
@@ -114,11 +108,16 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
-        isStarted = true
         if (screen is Screen.Recording) render()
         store.onChange = {
-            runOnUiThread { if (showsStoredHikes()) render() }
+            runOnUiThread {
+                // Waypoints can also come from the lock screen.
+                if (showsStoredHikes() || screen is Screen.Recording) render()
+                showPosition()
+                HikeNotification.update(this)
+            }
         }
+        HikeNotification.update(this)
         if (showsStoredHikes()) render()
         if (store.isConnected) loadSheetHikes()
     }
@@ -127,8 +126,6 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         store.onChange = null
-        isStarted = false
-        locator.stop()
         super.onStop()
     }
 
@@ -174,7 +171,6 @@ class MainActivity : Activity() {
 
     private fun render() {
         saveForm = null
-        if (isStarted && store.running() != null) locator.start() else locator.stop()
         root.removeAllViews()
         when (val s = screen) {
             Screen.List -> showList()
@@ -235,19 +231,32 @@ class MainActivity : Activity() {
         val hike = Hike(started = LocalDate.now(), participants = store.participants)
         store.add(hike)
         open(Screen.Recording(hike.id))
-        if (!locator.isAllowed) requestPermissions(LOCATION_PERMISSIONS, LOCATION_ACCESS)
+        val missing = buildList {
+            if (!Locator.isAllowed(this@MainActivity)) addAll(LOCATION_PERMISSIONS)
+            if (Build.VERSION.SDK_INT >= 33 && !HikeNotification.isAllowed(this@MainActivity)) add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), ACCESS)
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != LOCATION_ACCESS) return
+        if (requestCode != ACCESS) return
         // Android no longer asks after the second refusal, so only the settings are left.
-        if (askedForLocation && !locator.isAllowed && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        val refused = permissions.firstOrNull()?.takeIf { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (askedForAccess && refused != null && !shouldShowRequestPermissionRationale(refused)) {
+            if (refused in LOCATION_PERMISSIONS) {
+                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+            } else {
+                openNotificationSettings()
+            }
         }
-        askedForLocation = false
+        askedForAccess = false
+        HikeNotification.update(this)
         if (screen is Screen.Recording) render()
     }
+
+    private fun openNotificationSettings() =
+        startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
 
     // ---------- On the way ----------
 
@@ -257,15 +266,28 @@ class MainActivity : Activity() {
         if (hike.points.isEmpty()) {
             content.put(label("Tap the large button when you set off or reach a point. The time is saved immediately, and you can add the name afterwards.", 16f, muted), 16)
         }
-        if (!locator.isAllowed) {
-            content.put(card { askedForLocation = true; requestPermissions(LOCATION_PERMISSIONS, LOCATION_ACCESS) }, 8).apply {
+        if (!Locator.isAllowed(this@MainActivity)) {
+            content.put(card { askedForAccess = true; requestPermissions(LOCATION_PERMISSIONS, ACCESS) }, 8).apply {
                 put(label("Positions are not saved", bold = true))
                 put(label("Tap to allow the precise location, so that waypoints appear on the map.", 14f, muted), 4)
             }
-        } else if (!locator.isSwitchedOn) {
+        } else if (!Locator.isSwitchedOn(this@MainActivity)) {
             content.put(card { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }, 8).apply {
                 put(label("The location is switched off", bold = true))
                 put(label("Tap to switch it on, so that waypoints appear on the map.", 14f, muted), 4)
+            }
+        }
+        if (!HikeNotification.isAllowed(this@MainActivity)) {
+            content.put(card {
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    askedForAccess = true
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), ACCESS)
+                } else {
+                    openNotificationSettings()
+                }
+            }, 8).apply {
+                put(label("No waypoints from the lock screen", bold = true))
+                put(label("Tap to allow notifications. The button for waypoints then appears on the lock screen.", 14f, muted), 4)
             }
         }
         showPoints(content, hike) { editPoint(hike.id, it) }
@@ -273,7 +295,7 @@ class MainActivity : Activity() {
         footer.put(button("Waypoint now", height = 88, size = 24f) {
             val p = Waypoint(LocalDate.now(), LocalTime.now().truncatedTo(ChronoUnit.MINUTES), "")
             store.update(hike.id) { it.with(p) }
-            locator.locate(hike.id, p.id)
+            WaypointService.locate(this@MainActivity, hike.id, p.id)
             render()
             editPoint(hike.id, p, isNew = true)
         })
@@ -344,7 +366,7 @@ class MainActivity : Activity() {
             val position = content.put(label("", 14f, muted), 8)
             showPosition = {
                 position.text = stored().position?.let { "Position: $it" }
-                    ?: if (locator.isWaitingFor(point.id)) "Getting the position. Keep the app open." else "No position. You can set it on the map."
+                    ?: if (WaypointService.isLocating(point.id)) "Getting the position …" else "No position. You can set it on the map."
             }
             showPosition()
         }
@@ -376,7 +398,7 @@ class MainActivity : Activity() {
             }
             .apply {
                 if (unsaved) setNegativeButton("Cancel", null)
-                else setNegativeButton("Delete") { _, _ -> locator.forget(point.id); store.update(id) { it.without(point.id) }; render() }
+                else setNegativeButton("Delete") { _, _ -> WaypointService.forget(point.id); store.update(id) { it.without(point.id) }; render() }
             }
             .create()
         dialog.setOnDismissListener { showPosition = {} }
@@ -668,7 +690,7 @@ class MainActivity : Activity() {
         fun setPosition(number: Int, position: GeoPoint?) {
             if (target.hikeId != null) {
                 val point = store.find(target.hikeId)?.points?.filter { it.time != null }?.getOrNull(number - 1) ?: return
-                locator.forget(point.id)
+                WaypointService.forget(point.id)
                 store.update(target.hikeId) { old -> old.copy(points = old.points.map { if (it.id == point.id) it.copy(position = position) else it }) }
             } else {
                 val old = sheetHike() ?: return
@@ -979,7 +1001,7 @@ class MainActivity : Activity() {
 
     private companion object {
         const val CHOOSE_SPREADSHEET = 1
-        const val LOCATION_ACCESS = 2
+        const val ACCESS = 2
         val LOCATION_PERMISSIONS = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         const val DRAFT = "draft"
         const val DOWNLOADING = "Downloading …"

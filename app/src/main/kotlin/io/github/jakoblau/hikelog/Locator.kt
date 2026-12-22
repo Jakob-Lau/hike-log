@@ -9,91 +9,101 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 
 /**
- * Follows the position while a hike is on the screen, and adds it to waypoints. Often the first position only arrives
- * some seconds after the tap, so a new waypoint waits for it.
+ * Finds the position of waypoints that were set just now. To save battery, it only uses GPS until a waypoint has a good
+ * position.
+ *
+ * @param onDone called when no waypoint is waiting any more
  */
-class Locator(private val context: Context, private val onPosition: (hikeId: String, pointId: String, GeoPoint) -> Unit) : LocationListener {
+class Locator(
+    private val context: Context,
+    private val onPosition: (hikeId: String, pointId: String, GeoPoint) -> Unit,
+    private val onDone: () -> Unit,
+) : LocationListener {
     private class Waiting(val hikeId: String, val pointId: String, val since: Long, var accuracy: Float = MAX_ACCURACY_M)
 
     private val manager = context.getSystemService(LocationManager::class.java)
+    private val clock = Handler(Looper.getMainLooper())
     private val waiting = mutableListOf<Waiting>()
-    private var last: Location? = null
     private var running = false
 
-    /** Called when a position arrives or [isWaitingFor] changes. */
-    var onChange: () -> Unit = {}
-
-    val isAllowed: Boolean get() = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-    val isSwitchedOn: Boolean get() = manager.isProviderEnabled(LocationManager.GPS_PROVIDER)
+    val isIdle: Boolean get() = waiting.isEmpty()
 
     @SuppressLint("MissingPermission")
-    fun start() {
-        if (running || !isAllowed) return
+    fun locate(hikeId: String, pointId: String) {
+        if (!isAllowed(context) || !isSwitchedOn(context)) return
+        waiting += Waiting(hikeId, pointId, SystemClock.elapsedRealtime())
+        if (running) return
         running = true
         val providers = listOfNotNull(
             LocationManager.GPS_PROVIDER,
             if (Build.VERSION.SDK_INT >= 31) LocationManager.FUSED_PROVIDER else null,
         )
         providers.filter { it in manager.allProviders }.forEach { manager.requestLocationUpdates(it, 1000, 0f, this, Looper.getMainLooper()) }
+        clock.postDelayed(::giveUpOldOnes, CHECK_MS)
     }
+
+    /** True until the waypoint has its first position. */
+    fun isWaitingFor(pointId: String): Boolean = waiting.any { it.pointId == pointId && it.accuracy == MAX_ACCURACY_M }
+
+    fun forget(pointId: String) = remove { it.pointId == pointId }
 
     fun stop() {
         if (!running) return
         running = false
+        clock.removeCallbacksAndMessages(null)
         manager.removeUpdates(this)
         waiting.clear()
     }
 
-    /** Adds the position to a waypoint that was set just now. */
-    fun locate(hikeId: String, pointId: String) {
-        if (!running) return
-        waiting += Waiting(hikeId, pointId, SystemClock.elapsedRealtime())
-        last?.takeIf { age(it) <= RECENT_MS }?.let(::use)
-    }
-
-    fun isWaitingFor(pointId: String): Boolean = waiting.any { it.pointId == pointId && it.accuracy == MAX_ACCURACY_M && !isOver(it) }
-
-    fun forget(pointId: String) {
-        waiting.removeAll { it.pointId == pointId }
-    }
-
     override fun onLocationChanged(location: Location) {
-        last = location
-        use(location)
-    }
-
-    private fun use(location: Location) {
-        val accuracy = if (location.hasAccuracy()) location.accuracy else return
-        waiting.removeAll(::isOver)
-        waiting.toList().filter { accuracy < it.accuracy }.forEach {
-            it.accuracy = accuracy
+        // The phone may first report where it was a while ago.
+        val age = SystemClock.elapsedRealtime() - location.elapsedRealtimeNanos / 1_000_000
+        if (!location.hasAccuracy() || age > RECENT_MS) return
+        waiting.toList().filter { location.accuracy < it.accuracy }.forEach {
+            it.accuracy = location.accuracy
             onPosition(it.hikeId, it.pointId, GeoPoint(location.latitude, location.longitude))
         }
-        waiting.removeAll { it.accuracy <= GOOD_ACCURACY_M }
-        onChange()
+        remove { it.accuracy <= GOOD_ACCURACY_M }
     }
 
-    /** A first position may take a while, but improving it only makes sense while the hiker is still close by. */
-    private fun isOver(waypoint: Waiting): Boolean =
-        SystemClock.elapsedRealtime() - waypoint.since > if (waypoint.accuracy == MAX_ACCURACY_M) FIRST_POSITION_MS else IMPROVE_MS
+    private fun giveUpOldOnes() {
+        val now = SystemClock.elapsedRealtime()
+        // A first position may take a while, but improving it only makes sense while the hiker is still close by.
+        remove { now - it.since > if (it.accuracy == MAX_ACCURACY_M) FIRST_POSITION_MS else IMPROVE_MS }
+        if (running) clock.postDelayed(::giveUpOldOnes, CHECK_MS)
+    }
 
-    private fun age(location: Location) = SystemClock.elapsedRealtime() - location.elapsedRealtimeNanos / 1_000_000
+    private fun remove(condition: (Waiting) -> Boolean) {
+        if (waiting.removeAll(condition) && waiting.isEmpty()) {
+            stop()
+            onDone()
+        }
+    }
 
-    override fun onProviderEnabled(provider: String) = onChange()
-    override fun onProviderDisabled(provider: String) = onChange()
+    // Older Android versions require these.
+    override fun onProviderEnabled(provider: String) = Unit
+    override fun onProviderDisabled(provider: String) = Unit
 
     @Deprecated("Deprecated in Java")
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
 
-    private companion object {
-        const val MAX_ACCURACY_M = 100f
-        const val GOOD_ACCURACY_M = 12f
-        const val RECENT_MS = 10_000L
-        const val IMPROVE_MS = 20_000L
-        const val FIRST_POSITION_MS = 120_000L
+    companion object {
+        private const val MAX_ACCURACY_M = 100f
+        private const val GOOD_ACCURACY_M = 12f
+        private const val RECENT_MS = 10_000L
+        private const val IMPROVE_MS = 20_000L
+        private const val FIRST_POSITION_MS = 120_000L
+        private const val CHECK_MS = 1_000L
+
+        fun isAllowed(context: Context): Boolean =
+            context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+        fun isSwitchedOn(context: Context): Boolean =
+            context.getSystemService(LocationManager::class.java).isProviderEnabled(LocationManager.GPS_PROVIDER)
     }
 }

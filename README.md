@@ -2,6 +2,7 @@
 
 Android app that records waypoints with their times during a hike and saves the finished hike to a Google Sheets spreadsheet.
 
+- Waypoints can be set from the lock screen, without unlocking the phone. On Android 16 and later, the running hike is a live update.
 - One tap saves the time immediately. The name can follow later, and every entry can be edited.
 - Everything is stored on the phone first, so no connection is needed on the way.
 - Finished hikes are saved to the spreadsheet in the background as soon as there is a connection.
@@ -31,7 +32,7 @@ Existing hikes are not overwritten. The app does not change the overview sheet `
 
 ## Positions and map
 
-The app asks for the precise location when you start a hike. It only uses it while a hike is open on the screen, so keep the app open for a few seconds after you set a waypoint. It saves the position of each waypoint, not the whole route. The line on the map therefore connects the waypoints directly.
+The app asks for the precise location when you start a hike. To save battery, it only uses GPS after you set a waypoint, for a few seconds and two minutes at most. The phone can be locked in the meantime. It saves the position of each waypoint, not the whole route. The line on the map therefore connects the waypoints directly.
 
 Maps come from [OpenTopoMap](https://opentopomap.org) and [OpenStreetMap](https://www.openstreetmap.org/copyright). Parts that you have viewed stay on the phone for a while.
 

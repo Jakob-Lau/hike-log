@@ -24,7 +24,7 @@ The spreadsheet needs one sheet per mountain and a sheet named `Template`:
 | --- | --- |
 | New mountain | A copy of `Template`, with times in column A and text in column B from row 11 on |
 | Known mountain | The next free column of its sheet, with time and text in one cell |
-| Positions | A column titled `GPS` and the date, to the right of all hikes, in the same rows as the waypoints |
+| Positions | One column per hike, titled `GPS` and the date, to the right of all hikes. Positions stand in the same rows as the waypoints. |
 | Several days | A blank row between days, a date such as `14. - 16.09.2023` and a duration such as `3 d` |
 
 Existing hikes are not overwritten. The app does not change the overview sheet `Übersicht`.

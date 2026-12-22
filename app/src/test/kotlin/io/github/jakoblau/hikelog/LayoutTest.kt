@@ -222,6 +222,29 @@ class LayoutTest {
     }
 
     @Test
+    fun `every hike on a mountain keeps its own positions, even in a copy without markers`() {
+        fun here(number: Int) = GeoPoint(47.0 + number / 10.0, 10.0)
+        // The older hikes are edited in an order that differs from their columns. Two new ones are on the same day.
+        val older = listOf("11.06.2003" to here(1), "26.09.2021" to here(2))
+        older.forEach { (date, position) ->
+            val original = Layout.hikes(sheets.read()).single { it.mountain == "Iseler" && it.date == date }
+            val changed = original.editable().let { it.copy(hikeId = date, entries = it.entries.map { e -> e.copy(position = position) }) }
+            sheets.apply(Layout.changes(sheets.read(), SheetEdit(original, changed))!!)
+        }
+        val morning = hike("Iseler", point("07:15", "los").copy(position = here(3)))
+        val evening = hike("Iseler", point("17:15", "los").copy(position = here(4)))
+        save(morning)
+        save(evening)
+        fun positions() = Layout.hikes(sheets.read()).filter { it.mountain == "Iseler" }.sortedBy { it.position }.map { it.entries.map { e -> e.position }.toSet() }
+        val expected = listOf(2, 1, 3, 4).map { setOf(here(it)) }
+        assertEquals(expected, positions())
+        val sheet = sheets.read().sheets.first { it.title == "Iseler" }
+        assertEquals(listOf("GPS 11.06.2003", "GPS 26.09.2021", "GPS 18.07.2026", "GPS 18.07.2026 (2)"), (6..9).map { sheet.text(10, it) })
+        sheets.loseMarkers()
+        assertEquals(expected, positions())
+    }
+
+    @Test
     fun `a missing template is reported`() {
         val spreadsheet = Spreadsheet("x", emptyList())
         val error = runCatching { Layout.changes(spreadsheet, hike("New"), 1) }.exceptionOrNull() as SheetsException
@@ -248,6 +271,8 @@ class FakeSheets {
 
     val formulas = mutableListOf<String>()
     val visible = mutableSetOf<Int>()
+
+    fun loseMarkers() = markers.clear()
 
     fun read(): Spreadsheet = Spreadsheet.parse(json())
 

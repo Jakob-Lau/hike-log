@@ -168,16 +168,20 @@ object Layout {
     private fun hasPositions(sheet: Sheet, column: Int): Boolean = column in sheet.positionIds ||
         (sheet.text(FIRST_ENTRY, column).startsWith(POSITIONS_TITLE) && (DISTANCE..PARTICIPANTS).all { sheet.text(it, column).isEmpty() })
 
-    /** Finds the positions of a hike by the marker, or by the date in the title if a copied file has lost its markers. */
+    /** Finds the positions of a hike by the marker, or by the title if a copied file has lost its markers. */
     private fun positionsColumn(sheet: Sheet, column: Int): Int? {
         val id = sheet.hikeIds[column]
         return sheet.positionIds.entries.find { id != null && it.value == id }?.key
             ?: (3..sheet.lastColumn).find {
-                it !in sheet.positionIds && hasPositions(sheet, it) && sheet.text(FIRST_ENTRY, it) == positionsTitle(sheet.text(DATE, column))
+                it !in sheet.positionIds && hasPositions(sheet, it) && sheet.text(FIRST_ENTRY, it) == positionsTitle(sheet, column, sheet.text(DATE, column))
             }
     }
 
-    private fun positionsTitle(date: String) = "$POSITIONS_TITLE $date".trim()
+    /** Hikes on the same mountain with the same date, or without one, are numbered, so that each has its own title. */
+    private fun positionsTitle(sheet: Sheet, column: Int, date: String): String {
+        val number = (2 until column).count { hasHike(sheet, it) && sheet.text(DATE, it) == date } + 1
+        return listOfNotNull(POSITIONS_TITLE, date.ifEmpty { null }, if (number > 1) "($number)" else null).joinToString(" ")
+    }
 
     private fun hike(sheet: Sheet, column: Int): SheetHike {
         val date = sheet.cell(DATE, column)
@@ -262,7 +266,7 @@ object Layout {
         if (entries.isNotEmpty()) requests += write(sheetId, POINTS, if (column == 2) 1 else column, entries)
         requests += marker(sheetId, column, METADATA_KEY, hike.id)
         if (positions != null) {
-            requests += write(sheetId, FIRST_ENTRY, positions, listOf(listOf(text(positionsTitle(dateText(hike))))) + lines.map { listOf(position(it)) })
+            requests += write(sheetId, FIRST_ENTRY, positions, listOf(listOf(text(positionsTitle(sheet, column, dateText(hike))))) + lines.map { listOf(position(it)) })
             requests += marker(sheetId, positions, POSITIONS_KEY, hike.id)
         }
         return json("requests" to JSONArray(requests))
@@ -378,9 +382,9 @@ object Layout {
         val positions = oldPositions ?: (sheet.lastColumn + 1).takeIf { entries.any { it.position != null } } ?: return requests
         if (oldPositions == null) {
             if (positions > sheet.columnCount) requests += append(sheet.id, "COLUMNS", positions - sheet.columnCount)
-            hike.hikeId?.let { requests += marker(sheet.id, positions, POSITIONS_KEY, it) }
         }
-        if (oldPositions == null || hike.date != sheet.text(DATE, column)) put(FIRST_ENTRY, positions, positionsTitle(hike.date))
+        if (positions !in sheet.positionIds && hike.hikeId != null) requests += marker(sheet.id, positions, POSITIONS_KEY, hike.hikeId)
+        if (oldPositions == null || hike.date != sheet.text(DATE, column)) put(FIRST_ENTRY, positions, positionsTitle(sheet, column, hike.date))
         entries.forEach { entry ->
             if (entry.source != null && old[entry.source].second.position == entry.position) return@forEach
             val row = if (entry.source != null) {

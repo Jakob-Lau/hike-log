@@ -173,6 +173,48 @@ class LayoutTest {
     }
 
     @Test
+    fun `positions of a new hike get their own column`() {
+        val here = GeoPoint(47.5, 10.123456)
+        val hike = hike("Säuling", point("07:15", "los").copy(position = here), point(null, "steep"), point("13:45", "an").copy(position = GeoPoint(47.6, 10.2)))
+        val sheet = save(hike).sheets.last()
+        assertEquals(listOf("", "", "GPS 18.07.2026", "47.50000, 10.12346", "", "47.60000, 10.20000"), column(sheet, 3, 8..13))
+        assertEquals(listOf(here, null, GeoPoint(47.6, 10.2)), Layout.hikes(sheets.read()).single { it.hikeId == hike.id }.entries.map { it.position })
+    }
+
+    @Test
+    fun `hikes stay next to each other and positions move to the right`() {
+        val here = GeoPoint(47.5, 10.1)
+        val first = hike("Säuling", point("07:15", "los").copy(position = here))
+        val second = hike("Säuling", point("08:15", "ab").copy(position = GeoPoint(47.7, 10.3)))
+        save(first)
+        val sheet = save(second).sheets.last()
+        assertEquals(listOf("7:15 Uhr", "los", "8:15 Uhr ab", "47.50000, 10.10000", "47.70000, 10.30000"), (1..5).map { sheet.text(11, it) })
+        val hikes = Layout.hikes(sheets.read()).filter { it.mountain == "Säuling" }
+        assertEquals(mapOf(first.id to here, second.id to GeoPoint(47.7, 10.3)), hikes.associate { it.hikeId to it.entries.single().position })
+    }
+
+    @Test
+    fun `positions of an older hike go behind all hikes and follow their entries`() {
+        val before = sheets.read().sheets.first { it.title == "Iseler" }
+        val here = GeoPoint(47.5, 10.4)
+        val first = edit("Iseler", "26.09.2021") { it.copy(entries = it.entries.map { e -> if (e.text == "Pause") e.copy(position = here) else e }) }
+        val saved = save(first)
+        var sheet = sheets.read().sheets.first { it.title == "Iseler" }
+        for (column in 1..3) assertEquals(column(before, column, 1..20), column(sheet, column, 1..20))
+        assertEquals(listOf("GPS 26.09.2021", "", "", "47.50000, 10.40000"), column(sheet, 4, 10..13))
+
+        // Entries are added above and below, and one is removed.
+        val there = GeoPoint(47.6, 10.5)
+        val entries = saved.editable().entries
+        val second = SheetEdit(saved, saved.copy(entries = listOf(entries[0], SheetEntry("08:00", "Auto", there), entries[1], entries[3], SheetEntry("14:00", "Alm", there), entries[4])))
+        val result = save(second)
+        assertEquals(listOf(null, there, null, here, there, null), result.entries.map { it.position })
+        sheet = sheets.read().sheets.first { it.title == "Iseler" }
+        assertEquals(column(before, 3, 1..20), column(sheet, 3, 1..20))
+        assertEquals(3, Layout.hikes(sheets.read()).size)
+    }
+
+    @Test
     fun `a missing template is reported`() {
         val spreadsheet = Spreadsheet("x", emptyList())
         val error = runCatching { Layout.changes(spreadsheet, hike("New"), 1) }.exceptionOrNull() as SheetsException
@@ -194,7 +236,9 @@ class FakeSheets {
             listOf("12:25 - 13:00 Uhr", "Pause"), emptyList(), listOf("nice weather"),
         ),
     )
-    private val markers = mutableListOf<Triple<Int, Int, String>>()
+    private val markers = mutableListOf<Marker>()
+    private class Marker(val sheet: Int, var column: Int, val key: String, val value: String)
+
     val formulas = mutableListOf<String>()
     val visible = mutableSetOf<Int>()
 
@@ -211,9 +255,9 @@ class FakeSheets {
                     JSONObject().put("values", JSONArray((0 until width).map { c -> page.cells[r to c] ?: JSONObject() }))
                 }))
                 .put("columnMetadata", JSONArray((0 until page.columns).map { c ->
-                    val ids = markers.filter { it.first == page.id && it.second == c }
+                    val ids = markers.filter { it.sheet == page.id && it.column == c }
                     if (ids.isEmpty()) JSONObject() else JSONObject().put("developerMetadata", JSONArray(ids.map {
-                        JSONObject().put("metadataKey", Layout.METADATA_KEY).put("metadataValue", it.third)
+                        JSONObject().put("metadataKey", it.key).put("metadataValue", it.value)
                     }))
                 }))))
     }))
@@ -233,11 +277,12 @@ class FakeSheets {
                 "appendDimension" -> page(request.getInt("sheetId")).let {
                     if (request.getString("dimension") == "ROWS") it.rows += request.getInt("length") else it.columns += request.getInt("length")
                 }
+                "insertDimension" -> insertColumn(request.getJSONObject("range"))
                 "updateCells" -> updateCells(request)
                 "insertRange", "deleteRange" -> shift(request.getJSONObject("range"), insert = name == "insertRange")
                 "createDeveloperMetadata" -> request.getJSONObject("developerMetadata").let {
                     val range = it.getJSONObject("location").getJSONObject("dimensionRange")
-                    markers += Triple(range.getInt("sheetId"), range.getInt("startIndex"), it.getString("metadataValue"))
+                    markers += Marker(range.getInt("sheetId"), range.getInt("startIndex"), it.getString("metadataKey"), it.getString("metadataValue"))
                 }
                 else -> error("unknown request $name")
             }
@@ -262,6 +307,16 @@ class FakeSheets {
                 }
             }
         }
+    }
+
+    private fun insertColumn(range: JSONObject) {
+        val page = page(range.getInt("sheetId"))
+        val start = range.getInt("startIndex")
+        page.columns++
+        val moved = page.cells.filterKeys { it.second >= start }
+        page.cells -= moved.keys
+        moved.forEach { (at, cell) -> page.cells[at.first to at.second + 1] = cell }
+        markers.filter { it.sheet == page.id && it.column >= start }.forEach { it.column++ }
     }
 
     private fun shift(range: JSONObject, insert: Boolean) {

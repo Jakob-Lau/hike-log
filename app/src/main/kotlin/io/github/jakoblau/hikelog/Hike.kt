@@ -19,6 +19,7 @@ data class Waypoint(
     val time: LocalTime?,
     val text: String,
     val id: String = UUID.randomUUID().toString(),
+    val position: GeoPoint? = null,
 ) {
     fun timeText(): String = time?.format(TIME) ?: ""
 }
@@ -104,6 +105,7 @@ object HikeJson {
         .put("points", JSONArray(hike.points.map {
             JSONObject().put("id", it.id).put("date", it.date.toString())
                 .put("time", it.time?.format(TIME) ?: JSONObject.NULL).put("text", it.text)
+                .put("position", it.position?.toString() ?: JSONObject.NULL)
         }))
 
     fun read(json: JSONObject): Hike = Hike(
@@ -126,6 +128,7 @@ object HikeJson {
                     time = if (p.isNull("time")) null else LocalTime.parse(p.getString("time"), TIME),
                     text = p.getString("text"),
                     id = p.getString("id"),
+                    position = p.position(),
                 )
             }
         },
@@ -138,6 +141,7 @@ object HikeJson {
         .put("hikeId", hike.hikeId ?: JSONObject.NULL).put("position", hike.position)
         .put("entries", JSONArray(hike.entries.map { 
             JSONObject().put("time", it.time).put("text", it.text).put("source", it.source ?: JSONObject.NULL)
+                .put("position", it.position?.toString() ?: JSONObject.NULL)
         }))
 
     fun write(edit: SheetEdit): JSONObject = JSONObject()
@@ -162,12 +166,14 @@ object HikeJson {
         duration = json.getString("duration"),
         entries = json.getJSONArray("entries").let { entries ->
             (0 until entries.length()).map(entries::getJSONObject).map {
-                SheetEntry(it.getString("time"), it.getString("text"), if (it.isNull("source")) null else it.getInt("source"))
+                SheetEntry(it.getString("time"), it.getString("text"), it.position(), if (it.isNull("source")) null else it.getInt("source"))
             }
         },
         hikeId = if (json.isNull("hikeId")) null else json.getString("hikeId"),
         position = json.getString("position"),
     )
+
+    private fun JSONObject.position(): GeoPoint? = if (isNull("position")) null else GeoPoint.parse(getString("position"))
 
     private fun JSONObject.number(name: String): Double? = if (isNull(name)) null else getDouble(name)
 }

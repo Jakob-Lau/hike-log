@@ -1,10 +1,14 @@
 package io.github.jakoblau.hikelog
 
+import android.Manifest
 import android.app.AlertDialog
 import android.app.job.JobScheduler
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Rect
+import android.location.Location
+import android.location.LocationManager
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.widget.EditText
@@ -16,6 +20,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -28,6 +34,10 @@ import java.io.File
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [36], qualifiers = "w411dp-h891dp-xhdpi")
 class MainActivityTest {
+    init {
+        Tiles.isOnline = false
+    }
+
     @Test
     fun `records, finishes and uploads a hike`() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
@@ -94,7 +104,7 @@ class MainActivityTest {
         root.tap("Save")
         val edit = store.pendingEdits().single()
         assertEquals("Lisa", edit.changed.participants)
-        assertEquals(listOf(SheetEntry("09:00", "Bergbahn", 0), SheetEntry("", "nice weather", 1), SheetEntry("09:45", "Einstieg")), edit.changed.entries)
+        assertEquals(listOf(SheetEntry("09:00", "Bergbahn", source = 0), SheetEntry("", "nice weather", source = 1), SheetEntry("09:45", "Einstieg")), edit.changed.entries)
         assertTrue(root.shows("Bergbahn"))
         assertFalse(UploadJob.uploadEdits(store) { throw SheetsException("changed", retry = false) })
         ShadowLooper.idleMainLooper()
@@ -109,6 +119,70 @@ class MainActivityTest {
         controller.pause().stop().destroy()
         store.delete(hike.id)
         store.disconnect()
+    }
+
+    @Test
+    fun `saves positions and shows them on the map`() {
+        val application = RuntimeEnvironment.getApplication()
+        shadowOf(application).grantPermissions(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+        val gps = shadowOf(application.getSystemService(LocationManager::class.java))
+        gps.setProviderEnabled(LocationManager.GPS_PROVIDER, true)
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val root = controller.get().window.decorView
+        val store = HikeStore.get(controller.get())
+
+        root.tap("Start a new hike")
+        root.tap("Waypoint now")
+        assertTrue(dialogView().texts().any { it.startsWith("Getting the position") })
+        gps.simulateLocation(location(47.5, 10.4, accuracy = 40f))
+        ShadowLooper.idleMainLooper()
+        gps.simulateLocation(location(47.50123, 10.41234, accuracy = 8f))
+        ShadowLooper.idleMainLooper()
+        assertTrue(dialogView().texts().contains("Position: 47.50123, 10.41234"))
+        closeDialog()
+        assertEquals(GeoPoint(47.50123, 10.41234), store.running()!!.points.single().position)
+
+        root.tap("Waypoint now")
+        closeDialog()
+        root.tap("Map")
+        root.tap("Set positions")
+        root.tap("›")
+        val map = root.descendants().filterIsInstance<MapView>().single()
+        map.moveTo(GeoPoint(47.51, 10.43))
+        root.tap("Set to the cross")
+        assertEquals(GeoPoint(47.51, 10.43), store.running()!!.points.last().position)
+        picture(root, "13-map-choosing")
+        root.tap("Done")
+        map.fit(map.markers.map { it.position })
+        picture(root, "14-map")
+        root.tap("Open in Bergfex")
+        assertTrue(dialogView().texts().any { it.contains("GPX importieren") })
+        ShadowDialog.getLatestDialog().dismiss()
+        root.tap("Back")
+        assertEquals(2, root.texts().count { it == "GPS" })
+        store.delete(store.running()!!.id)
+
+        // The position of an older hike becomes a change for the spreadsheet.
+        store.spreadsheetId = "ID"
+        store.replaceSheetHikes(listOf(sheetHike("Iseler", null)))
+        controller.pause().stop().destroy()
+        val second = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val list = second.get().window.decorView
+        list.tap("Iseler")
+        list.tap("Map")
+        list.tap("Set positions")
+        list.tap("Set to the cross")
+        assertEquals(1, store.pendingEdits().single().changed.entries.count { it.position != null })
+        second.pause().stop().destroy()
+        store.disconnect()
+    }
+
+    private fun location(latitude: Double, longitude: Double, accuracy: Float) = Location(LocationManager.GPS_PROVIDER).also {
+        it.latitude = latitude
+        it.longitude = longitude
+        it.accuracy = accuracy
+        it.time = System.currentTimeMillis()
+        it.elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
     }
 
     @Test

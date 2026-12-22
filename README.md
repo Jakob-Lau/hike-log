@@ -6,6 +6,8 @@ Android app that records waypoints with their times during a hike and saves the 
 - Everything is stored on the phone first, so no connection is needed on the way.
 - Finished hikes are saved to the spreadsheet in the background as soon as there is a connection.
 - Hikes that are already in the spreadsheet are shown in the app, also without a connection.
+- Waypoints get their GPS position, and every hike can be shown on a map. Positions can be set and changed there later.
+- A hike can be handed to Bergfex as a GPX file.
 - Hikes in the spreadsheet can be edited in the app. Only the cells that you change are written.
 
 ## Install the app
@@ -22,9 +24,18 @@ The spreadsheet needs one sheet per mountain and a sheet named `Template`:
 | --- | --- |
 | New mountain | A copy of `Template`, with times in column A and text in column B from row 11 on |
 | Known mountain | The next free column of its sheet, with time and text in one cell |
+| Positions | A column titled `GPS` and the date, to the right of all hikes, in the same rows as the waypoints |
 | Several days | A blank row between days, a date such as `14. - 16.09.2023` and a duration such as `3 d` |
 
 Existing hikes are not overwritten. The app does not change the overview sheet `Übersicht`.
+
+## Positions and map
+
+The app asks for the precise location when you start a hike. It only uses it while a hike is open on the screen, so keep the app open for a few seconds after you set a waypoint. It saves the position of each waypoint, not the whole route. The line on the map therefore connects the waypoints directly.
+
+Maps come from [OpenTopoMap](https://opentopomap.org) and [OpenStreetMap](https://www.openstreetmap.org/copyright). Parts that you have viewed stay on the phone for a while.
+
+**Open in Bergfex** hands over a GPX file with the waypoints and a track. If Bergfex does not take it directly, save the file and choose **GPX importieren** in the Bergfex settings.
 
 ## Google Cloud project
 

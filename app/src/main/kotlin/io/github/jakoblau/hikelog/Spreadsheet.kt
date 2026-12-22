@@ -9,6 +9,7 @@ import java.util.Locale
 data class SheetEntry(
     val time: String,
     val text: String,
+    val position: GeoPoint? = null,
     /** While the hike is edited: the index of this entry before the edit. Null for new entries. */
     val source: Int? = null,
 )
@@ -57,6 +58,8 @@ class Sheet(
     private val cells: List<List<Cell>>,
     /** IDs of the hikes that this app saved, by column. */
     val hikeIds: Map<Int, String>,
+    /** IDs of the hikes that the columns with positions belong to, by column. */
+    val positionIds: Map<Int, String>,
 ) {
     val lastRow: Int = cells.indexOfLast { row -> row.any { it.text.isNotBlank() } } + 1
     val lastColumn: Int = cells.maxOfOrNull { row -> row.indexOfLast { it.text.isNotBlank() } + 1 } ?: 0
@@ -101,14 +104,17 @@ class Spreadsheet(val title: String, val sheets: List<Sheet>) {
                             )
                         }
                     },
-                    hikeIds = data?.optJSONArray("columnMetadata").objects().mapIndexedNotNull { index, column ->
-                        column.optJSONArray("developerMetadata").objects()
-                            .find { it.optString("metadataKey") == Layout.METADATA_KEY }
-                            ?.let { index + 1 to it.getString("metadataValue") }
-                    }.toMap(),
+                    hikeIds = markers(data, Layout.METADATA_KEY),
+                    positionIds = markers(data, Layout.POSITIONS_KEY),
                 )
             },
         )
+
+        private fun markers(data: JSONObject?, key: String): Map<Int, String> =
+            data?.optJSONArray("columnMetadata").objects().mapIndexedNotNull { index, column ->
+                column.optJSONArray("developerMetadata").objects().find { it.optString("metadataKey") == key }
+                    ?.let { index + 1 to it.getString("metadataValue") }
+            }.toMap()
 
         private fun JSONArray?.objects(): List<JSONObject> =
             if (this == null) emptyList() else (0 until length()).map { optJSONObject(it) ?: JSONObject() }
@@ -119,13 +125,15 @@ class Spreadsheet(val title: String, val sheets: List<Sheet>) {
  * Knows how hikes are arranged in the spreadsheet.
  *
  * Every mountain has its own sheet. The first hike uses column B, with the times in column A. Further hikes on
- * the same mountain use one column each, with time and text in one cell. The overview is left alone, because the
+ * the same mountain use one column each, with time and text in one cell. Positions stand in columns of their own to
+ * the right of all hikes, in the same rows as the waypoints. The overview is left alone, because the
  * spreadsheet has its own script that fills it.
  */
 object Layout {
     const val TEMPLATE = "Template"
     const val OVERVIEW = "Übersicht"
     const val METADATA_KEY = "hike-log-id"
+    const val POSITIONS_KEY = "hike-log-positions-of"
 
     private const val MOUNTAIN = 1
     private const val AREA = 2
@@ -137,6 +145,7 @@ object Layout {
     private const val PARTICIPANTS = 9
     private const val FIRST_ENTRY = 10
     private const val POINTS = 11
+    private const val POSITIONS_TITLE = "GPS"
 
     private val EPOCH: LocalDate = LocalDate.of(1899, 12, 30)
     private const val TIME = """\d{1,2}:\d{2}(?:\s*Uhr)?|\d{1,2}[.:]\d{2}\s*Uhr"""
@@ -154,7 +163,21 @@ object Layout {
     }.sortedByDescending { it.sortDate }
 
     private fun hasHike(sheet: Sheet, column: Int): Boolean =
-        (DISTANCE..maxOf(sheet.lastRow, PARTICIPANTS)).any { sheet.text(it, column).isNotEmpty() }
+        !hasPositions(sheet, column) && (DISTANCE..maxOf(sheet.lastRow, PARTICIPANTS)).any { sheet.text(it, column).isNotEmpty() }
+
+    private fun hasPositions(sheet: Sheet, column: Int): Boolean = column in sheet.positionIds ||
+        (sheet.text(FIRST_ENTRY, column).startsWith(POSITIONS_TITLE) && (DISTANCE..PARTICIPANTS).all { sheet.text(it, column).isEmpty() })
+
+    /** Finds the positions of a hike by the marker, or by the date in the title if a copied file has lost its markers. */
+    private fun positionsColumn(sheet: Sheet, column: Int): Int? {
+        val id = sheet.hikeIds[column]
+        return sheet.positionIds.entries.find { id != null && it.value == id }?.key
+            ?: (3..sheet.lastColumn).find {
+                it !in sheet.positionIds && hasPositions(sheet, it) && sheet.text(FIRST_ENTRY, it) == positionsTitle(sheet.text(DATE, column))
+            }
+    }
+
+    private fun positionsTitle(date: String) = "$POSITIONS_TITLE $date".trim()
 
     private fun hike(sheet: Sheet, column: Int): SheetHike {
         val date = sheet.cell(DATE, column)
@@ -175,11 +198,14 @@ object Layout {
     }
 
     /** The entries of a hike with their rows. */
-    private fun entries(sheet: Sheet, column: Int): List<Pair<Int, SheetEntry>> =
-        (listOf(VARIANT) + (FIRST_ENTRY..sheet.lastRow)).mapNotNull { row ->
+    private fun entries(sheet: Sheet, column: Int): List<Pair<Int, SheetEntry>> {
+        val positions = positionsColumn(sheet, column)
+        return (listOf(VARIANT) + (FIRST_ENTRY..sheet.lastRow)).mapNotNull { row ->
             val first = if (column == 2 && row != VARIANT) sheet.text(row, 1) else ""
-            entry(first, sheet.text(row, column))?.let { row to it }
+            val position = positions?.let { GeoPoint.parse(sheet.text(row, it)) }
+            entry(first, sheet.text(row, column))?.let { row to it.copy(position = position) }
         }
+    }
 
     private fun entry(first: String, second: String): SheetEntry? = when {
         first.isEmpty() && second.isEmpty() -> null
@@ -215,8 +241,14 @@ object Layout {
             requests += request("updateSheetProperties", "properties" to json("sheetId" to newSheetId, "hidden" to false), "fields" to "hidden")
         }
         val column = if (existing == null) 2 else freeColumn(existing)
-        val entries = entries(hike, twoColumns = column == 2)
-        if (column > sheet.columnCount) requests += append(sheetId, "COLUMNS", column - sheet.columnCount)
+        val lines = lines(hike)
+        val entries = lines.map { if (column == 2) listOf(text(timeText(it.time)), text(it.text)) else listOf(text(oneCell(it))) }
+        // Hikes stay next to each other, so columns with positions move to the right.
+        val moved = if (hasPositions(sheet, column)) 1 else 0
+        if (moved > 0) requests += request("insertDimension", "inheritFromBefore" to true, "range" to columns(sheetId, column))
+        val positions = if (lines.any { it.position != null }) maxOf(sheet.lastColumn + moved, column) + 1 else null
+        val missingColumns = (positions ?: column) - sheet.columnCount - moved
+        if (missingColumns > 0) requests += append(sheetId, "COLUMNS", missingColumns)
         val missingRows = POINTS - 1 + entries.size - sheet.rowCount
         if (missingRows > 0) requests += append(sheetId, "ROWS", missingRows)
 
@@ -228,7 +260,11 @@ object Layout {
             listOf(number(hike.distanceKm)), listOf(number(hike.ascentM)), listOf(duration(hike)), listOf(date(hike)), listOf(text(hike.participants)),
         ))
         if (entries.isNotEmpty()) requests += write(sheetId, POINTS, if (column == 2) 1 else column, entries)
-        requests += marker(sheetId, column, hike.id)
+        requests += marker(sheetId, column, METADATA_KEY, hike.id)
+        if (positions != null) {
+            requests += write(sheetId, FIRST_ENTRY, positions, listOf(listOf(text(positionsTitle(dateText(hike))))) + lines.map { listOf(position(it)) })
+            requests += marker(sheetId, positions, POSITIONS_KEY, hike.id)
+        }
         return json("requests" to JSONArray(requests))
     }
 
@@ -257,8 +293,8 @@ object Layout {
         if (old.duration != new.duration) put(DURATION, column, numberOrText(new.duration))
         if (old.date != new.date) put(DATE, column, dayIn(new.date)?.takeIf { SINGLE_DAY.matches(new.date) }?.let(::day) ?: text(new.date))
         if (old.participants != new.participants) put(PARTICIPANTS, column, text(new.participants))
-        requests += entryChanges(sheet, column, new.entries)
-        if (new.hikeId != null && current.hikeId == null) requests += marker(sheet.id, column, new.hikeId)
+        requests += entryChanges(sheet, column, new)
+        if (new.hikeId != null && current.hikeId == null) requests += marker(sheet.id, column, METADATA_KEY, new.hikeId)
         return json("requests" to JSONArray(requests))
     }
 
@@ -276,22 +312,26 @@ object Layout {
         fun content(hike: SheetHike) = listOf(
             number(hike.distance), number(hike.ascent), number(hike.duration), hike.participants.trim(),
             if (SINGLE_DAY.matches(hike.date)) dayIn(hike.date) else hike.date.trim(),
-            hike.entries.map { plainTime(it.time) to it.text.trim() },
+            hike.entries.map { Triple(plainTime(it.time), it.text.trim(), it.position) },
         )
         return content(a) == content(b)
     }
 
     /** Works from the bottom to the top, so that the rows above keep their numbers. */
-    private fun entryChanges(sheet: Sheet, column: Int, entries: List<SheetEntry>): List<JSONObject> {
+    private fun entryChanges(sheet: Sheet, column: Int, hike: SheetHike): List<JSONObject> {
+        val entries = hike.entries
         val old = entries(sheet, column)
+        val oldPositions = positionsColumn(sheet, column)
         val firstColumn = if (column == 2) 1 else column
         val requests = mutableListOf<JSONObject>()
         fun put(row: Int, at: Int, value: String) { requests += write(sheet.id, row, at, listOf(listOf(text(value)))) }
         fun shift(name: String, row: Int, count: Int) {
-            requests += request(name, "shiftDimension" to "ROWS", "range" to json(
-                "sheetId" to sheet.id, "startRowIndex" to row - 1, "endRowIndex" to row - 1 + count,
-                "startColumnIndex" to firstColumn - 1, "endColumnIndex" to column,
-            ))
+            listOfNotNull(firstColumn..column, oldPositions?.let { it..it }).forEach { columns ->
+                requests += request(name, "shiftDimension" to "ROWS", "range" to json(
+                    "sheetId" to sheet.id, "startRowIndex" to row - 1, "endRowIndex" to row - 1 + count,
+                    "startColumnIndex" to columns.first - 1, "endColumnIndex" to columns.last,
+                ))
+            }
         }
 
         entries.forEach { entry ->
@@ -332,6 +372,26 @@ object Layout {
                 })
             }
         }
+
+        // Positions come last, when every entry is in its new row.
+        fun rowsBefore(row: Int) = insertions.filterKeys { it < row }.values.sumOf { it.size } - removed.count { it in FIRST_ENTRY until row }
+        val positions = oldPositions ?: (sheet.lastColumn + 1).takeIf { entries.any { it.position != null } } ?: return requests
+        if (oldPositions == null) {
+            if (positions > sheet.columnCount) requests += append(sheet.id, "COLUMNS", positions - sheet.columnCount)
+            hike.hikeId?.let { requests += marker(sheet.id, positions, POSITIONS_KEY, it) }
+        }
+        if (oldPositions == null || hike.date != sheet.text(DATE, column)) put(FIRST_ENTRY, positions, positionsTitle(hike.date))
+        entries.forEach { entry ->
+            if (entry.source != null && old[entry.source].second.position == entry.position) return@forEach
+            val row = if (entry.source != null) {
+                val before = old[entry.source].first
+                if (before == VARIANT) VARIANT else before + rowsBefore(before) + (insertions[before]?.size ?: 0)
+            } else {
+                val at = insertions.entries.first { (_, new) -> new.any { it === entry } }
+                at.key + rowsBefore(at.key) + at.value.indexOfFirst { it === entry }
+            }
+            requests += write(sheet.id, row, positions, listOf(listOf(position(entry))))
+        }
         return requests
     }
 
@@ -353,35 +413,34 @@ object Layout {
 
     /** The column after the last one with content below the title, starting with column B. */
     private fun freeColumn(sheet: Sheet): Int {
-        val last = (2..sheet.lastColumn).lastOrNull { column -> (VARIANT..sheet.lastRow).any { sheet.text(it, column).isNotEmpty() } } ?: 1
+        val last = (2..sheet.lastColumn).lastOrNull { column -> !hasPositions(sheet, column) && (VARIANT..sheet.lastRow).any { sheet.text(it, column).isNotEmpty() } } ?: 1
         // Text in column A next to an empty column B would be overwritten.
         return if (last == 1 && sheet.lastRow >= POINTS) 3 else last + 1
     }
 
-    private fun entries(hike: Hike, twoColumns: Boolean): List<List<JSONObject>> {
-        fun row(first: String, second: String) =
-            if (twoColumns) listOf(text(first), text(second)) else listOf(text("$first $second".trim()))
-        val days = hike.points.groupBy { it.date }.toSortedMap().values.map { points ->
-            points.map { p -> row(p.time?.let { "${it.hour}:${it.minute.toString().padStart(2, '0')} Uhr" } ?: "", p.text) }
-        }
-        val notes = hike.notes.lines().map(String::trim).filter(String::isNotEmpty).map { row(it, "") }
+    private fun lines(hike: Hike): List<SheetEntry> {
+        val days = hike.points.groupBy { it.date }.toSortedMap().values.map { points -> points.map { SheetEntry(it.timeText(), it.text, it.position) } }
+        // Notes start in the first column.
+        val notes = hike.notes.lines().map(String::trim).filter(String::isNotEmpty).map { SheetEntry(it, "") }
         // A blank row separates the days and the notes.
-        return (days + listOf(notes)).filter { it.isNotEmpty() }.reduceOrNull { all, next -> all + listOf(row("", "")) + next } ?: emptyList()
+        return (days + listOf(notes)).filter { it.isNotEmpty() }.reduceOrNull { all, next -> all + SheetEntry("", "") + next } ?: emptyList()
     }
 
     private fun duration(hike: Hike): JSONObject = if (hike.days().size > 1) text("${hike.days().size} d") else number(hike.hours)
 
     /** One day: a real date. Several days: text such as "14. - 16.09.2023". */
-    private fun date(hike: Hike): JSONObject {
+    private fun date(hike: Hike): JSONObject = hike.days().let { if (it.size == 1) day(it.first()) else text(dateText(hike)) }
+
+    private fun dateText(hike: Hike): String {
         val from = hike.days().first()
         val to = hike.days().last()
-        if (from == to) return day(from)
+        if (from == to) return String.format(Locale.ROOT, "%02d.%02d.%d", from.dayOfMonth, from.monthValue, from.year)
         val start = when {
             from.year != to.year -> String.format(Locale.ROOT, "%02d.%02d.%d", from.dayOfMonth, from.monthValue, from.year)
             from.month != to.month -> String.format(Locale.ROOT, "%02d.%02d.", from.dayOfMonth, from.monthValue)
             else -> String.format(Locale.ROOT, "%02d.", from.dayOfMonth)
         }
-        return text(start + String.format(Locale.ROOT, " - %02d.%02d.%d", to.dayOfMonth, to.monthValue, to.year))
+        return start + String.format(Locale.ROOT, " - %02d.%02d.%d", to.dayOfMonth, to.monthValue, to.year)
     }
 
     private fun day(date: LocalDate): JSONObject = json(
@@ -392,6 +451,8 @@ object Layout {
     /** Written as a plain string, so that input such as "=..." never becomes a formula. */
     private fun text(value: String): JSONObject =
         if (value.isBlank()) JSONObject() else json("userEnteredValue" to json("stringValue" to value.trim()))
+
+    private fun position(entry: SheetEntry): JSONObject = text(entry.position?.toString() ?: "")
 
     private fun number(value: Double?): JSONObject =
         if (value == null) JSONObject() else json("userEnteredValue" to json("numberValue" to value))
@@ -404,12 +465,13 @@ object Layout {
         "fields" to if (rows.flatten().any { it.has("userEnteredFormat") }) "userEnteredValue,userEnteredFormat.numberFormat" else "userEnteredValue",
     )
 
-    private fun marker(sheetId: Int, column: Int, hikeId: String): JSONObject = request("createDeveloperMetadata", "developerMetadata" to json(
-        "metadataKey" to METADATA_KEY, "metadataValue" to hikeId, "visibility" to "DOCUMENT",
-        "location" to json("dimensionRange" to json(
-            "sheetId" to sheetId, "dimension" to "COLUMNS", "startIndex" to column - 1, "endIndex" to column,
-        )),
+    private fun marker(sheetId: Int, column: Int, key: String, hikeId: String): JSONObject = request("createDeveloperMetadata", "developerMetadata" to json(
+        "metadataKey" to key, "metadataValue" to hikeId, "visibility" to "DOCUMENT",
+        "location" to json("dimensionRange" to columns(sheetId, column)),
     ))
+
+    private fun columns(sheetId: Int, column: Int): JSONObject =
+        json("sheetId" to sheetId, "dimension" to "COLUMNS", "startIndex" to column - 1, "endIndex" to column)
 
     private fun append(sheetId: Int, dimension: String, count: Int): JSONObject =
         request("appendDimension", "sheetId" to sheetId, "dimension" to dimension, "length" to count)

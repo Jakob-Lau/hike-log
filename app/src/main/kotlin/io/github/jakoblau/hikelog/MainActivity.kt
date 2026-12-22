@@ -1,5 +1,6 @@
 package io.github.jakoblau.hikelog
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DatePickerDialog
@@ -7,12 +8,16 @@ import android.app.TimePickerDialog
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.graphics.Insets
+import android.location.Geocoder
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.text.method.DigitsKeyListener
+import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -20,6 +25,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -32,6 +38,8 @@ import org.json.JSONObject
 import java.io.IOException
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Locale
@@ -46,6 +54,9 @@ class MainActivity : Activity() {
         data class Details(val id: String) : Screen()
         data class SheetDetails(val position: String) : Screen()
         object SheetEditing : Screen()
+
+        /** Shows a hike on this phone or one in the spreadsheet, and leads back to [from]. */
+        data class Map(val hikeId: String?, val sheetPosition: String?, val from: Screen) : Screen()
     }
 
     private lateinit var ui: Ui
@@ -57,6 +68,15 @@ class MainActivity : Activity() {
     /** The hike on the editing screen, before it is saved. */
     private var draft: SheetHike? = null
 
+    private lateinit var locator: Locator
+    private var isStarted = false
+
+    /** Set if the user asked for the location access, as opposed to the start of a hike. */
+    private var askedForLocation = false
+
+    /** Refreshes the position in the open waypoint dialog. */
+    private var showPosition: () -> Unit = {}
+
     /** What the settings say about the connection to the spreadsheet. */
     private var connectionMessage = ""
     private var connectionFailed = false
@@ -67,6 +87,11 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         ui = Ui(this)
         store = HikeStore.get(this)
+        locator = Locator(this) { hikeId, pointId, position ->
+            store.update(hikeId) { hike -> hike.copy(points = hike.points.map { if (it.id == pointId) it.copy(position = position) else it }) }
+            if (screen is Screen.Recording) render()
+        }
+        locator.onChange = { showPosition() }
         root = ui.column()
         root.setBackgroundColor(getColor(R.color.background))
         root.setOnApplyWindowInsetsListener { v, i -> applyInsets(v, i) }
@@ -89,6 +114,8 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        isStarted = true
+        if (screen is Screen.Recording) render()
         store.onChange = {
             runOnUiThread { if (showsStoredHikes()) render() }
         }
@@ -96,10 +123,12 @@ class MainActivity : Activity() {
         if (store.isConnected) loadSheetHikes()
     }
 
-    private fun showsStoredHikes() = screen !is Screen.Recording && screen !is Screen.Finishing && screen !is Screen.SheetEditing
+    private fun showsStoredHikes() = screen !is Screen.Recording && screen !is Screen.Finishing && screen !is Screen.SheetEditing && screen !is Screen.Map
 
     override fun onStop() {
         store.onChange = null
+        isStarted = false
+        locator.stop()
         super.onStop()
     }
 
@@ -131,6 +160,7 @@ class MainActivity : Activity() {
         when (val s = screen) {
             is Screen.Finishing -> open(Screen.Recording(s.id))
             Screen.SheetEditing -> leaveSheetEditing()
+            is Screen.Map -> open(s.from)
             is Screen.Details, is Screen.SheetDetails, Screen.Settings -> open(Screen.List)
             else -> super.onBackPressed()
         }
@@ -144,6 +174,7 @@ class MainActivity : Activity() {
 
     private fun render() {
         saveForm = null
+        if (isStarted && store.running() != null) locator.start() else locator.stop()
         root.removeAllViews()
         when (val s = screen) {
             Screen.List -> showList()
@@ -152,6 +183,7 @@ class MainActivity : Activity() {
             is Screen.Finishing -> store.find(s.id)?.let(::showFinishing) ?: open(Screen.List)
             is Screen.Details -> store.find(s.id)?.let(::showDetails) ?: open(Screen.List)
             is Screen.SheetDetails -> store.sheetHikes.find { it.position == s.position }?.let(::showSheetDetails) ?: open(Screen.List)
+            is Screen.Map -> showMap(s)
             Screen.SheetEditing -> draft?.let(::showSheetEditing) ?: open(Screen.List)
         }
         root.requestApplyInsets()
@@ -203,6 +235,18 @@ class MainActivity : Activity() {
         val hike = Hike(started = LocalDate.now(), participants = store.participants)
         store.add(hike)
         open(Screen.Recording(hike.id))
+        if (!locator.isAllowed) requestPermissions(LOCATION_PERMISSIONS, LOCATION_ACCESS)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != LOCATION_ACCESS) return
+        // Android no longer asks after the second refusal, so only the settings are left.
+        if (askedForLocation && !locator.isAllowed && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
+        askedForLocation = false
+        if (screen is Screen.Recording) render()
     }
 
     // ---------- On the way ----------
@@ -213,11 +257,23 @@ class MainActivity : Activity() {
         if (hike.points.isEmpty()) {
             content.put(label("Tap the large button when you set off or reach a point. The time is saved immediately, and you can add the name afterwards.", 16f, muted), 16)
         }
+        if (!locator.isAllowed) {
+            content.put(card { askedForLocation = true; requestPermissions(LOCATION_PERMISSIONS, LOCATION_ACCESS) }, 8).apply {
+                put(label("Positions are not saved", bold = true))
+                put(label("Tap to allow the precise location, so that waypoints appear on the map.", 14f, muted), 4)
+            }
+        } else if (!locator.isSwitchedOn) {
+            content.put(card { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }, 8).apply {
+                put(label("The location is switched off", bold = true))
+                put(label("Tap to switch it on, so that waypoints appear on the map.", 14f, muted), 4)
+            }
+        }
         showPoints(content, hike) { editPoint(hike.id, it) }
         val footer = footer()
         footer.put(button("Waypoint now", height = 88, size = 24f) {
             val p = Waypoint(LocalDate.now(), LocalTime.now().truncatedTo(ChronoUnit.MINUTES), "")
             store.update(hike.id) { it.with(p) }
+            locator.locate(hike.id, p.id)
             render()
             editPoint(hike.id, p, isNew = true)
         })
@@ -225,6 +281,7 @@ class MainActivity : Activity() {
         row.put(button("Remark", filled = false) {
             editPoint(hike.id, Waypoint(hike.points.lastOrNull()?.date ?: LocalDate.now(), null, ""), isNew = true, unsaved = true)
         }, weight = 1f)
+        row.put(button("Map", filled = false) { open(Screen.Map(hike.id, null, screen)) }, 8, 1f)
         row.put(button("Discard", filled = false) {
             confirm("Discard this hike?", "All its waypoints will be deleted.", "Discard") {
                 store.delete(hike.id)
@@ -241,18 +298,19 @@ class MainActivity : Activity() {
         hike.points.forEach { p ->
             if (severalDays && p.date != day) target.put(label(dateText(p.date), 14f, accent, bold = true), 14)
             day = p.date
-            val row = showEntry(target, p.timeText(), p.text.ifBlank { "unnamed" }, named = p.text.isNotBlank())
+            val row = showEntry(target, p.timeText(), p.text.ifBlank { "unnamed" }, named = p.text.isNotBlank(), located = p.position != null)
             if (onClick != null) row.setOnClickListener { onClick(p) }
         }
     }
 
-    private fun showEntry(target: LinearLayout, time: String, content: String, named: Boolean = true): LinearLayout = with(ui) {
+    private fun showEntry(target: LinearLayout, time: String, content: String, named: Boolean = true, located: Boolean = false): LinearLayout = with(ui) {
         val row = target.put(row(), 6)
         row.background = card().background
         row.setPadding(dp(14), dp(12), dp(14), dp(12))
         row.minimumHeight = dp(52)
         if (time.isNotEmpty()) row.put(label(time, 16f, accent, bold = true)).minWidth = dp(64)
         row.put(label(content, 16f, if (named) text else muted), if (time.isEmpty()) 0 else 8, 1f)
+        if (located) row.put(label("GPS", 12f, muted), 8).contentDescription = "has a position"
         row
     }
 
@@ -281,6 +339,15 @@ class MainActivity : Activity() {
             }, 8, 1f)
         }
         content.put(name, 12)
+        fun stored() = store.find(id)?.points?.find { it.id == point.id } ?: point
+        if (point.time != null) {
+            val position = content.put(label("", 14f, muted), 8)
+            showPosition = {
+                position.text = stored().position?.let { "Position: $it" }
+                    ?: if (locator.isWaitingFor(point.id)) "Getting the position. Keep the app open." else "No position. You can set it on the map."
+            }
+            showPosition()
+        }
         if (point.time != null) {
             val words = row()
             QUICK_WORDS.forEachIndexed { i, word ->
@@ -298,7 +365,8 @@ class MainActivity : Activity() {
             .setTitle(if (point.time == null) "Remark" else if (isNew) "Waypoint saved" else "Edit waypoint")
             .setView(ScrollView(this@MainActivity).apply { addView(content) })
             .setPositiveButton("Done") { _, _ ->
-                val done = point.copy(text = name.text.toString().trim())
+                // The position may have arrived while the dialog was open.
+                val done = point.copy(text = name.text.toString().trim(), position = stored().position)
                 if (unsaved) {
                     if (done.text.isNotEmpty()) store.update(id) { it.with(done) }
                 } else {
@@ -308,9 +376,10 @@ class MainActivity : Activity() {
             }
             .apply {
                 if (unsaved) setNegativeButton("Cancel", null)
-                else setNegativeButton("Delete") { _, _ -> store.update(id) { it.without(point.id) }; render() }
+                else setNegativeButton("Delete") { _, _ -> locator.forget(point.id); store.update(id) { it.without(point.id) }; render() }
             }
             .create()
+        dialog.setOnDismissListener { showPosition = {} }
         name.setOnEditorActionListener { _, _, _ -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick(); true }
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         dialog.show()
@@ -424,6 +493,7 @@ class MainActivity : Activity() {
                 UploadJob.schedule(this@MainActivity)
             })
         }
+        footer.put(button("Map", filled = false) { open(Screen.Map(hike.id, null, screen)) }, 8)
         val row = footer.put(row(), 8)
         if (hike.status != Status.UPLOADED && store.running() == null) {
             row.put(button("Edit", filled = false) {
@@ -447,13 +517,15 @@ class MainActivity : Activity() {
             sheetDateText(hike), hike.area, hike.participants,
             listOf(unit(hike.distance, "km"), unit(hike.ascent, "m ascent"), unit(hike.duration, "h")).filter { it.isNotEmpty() }.joinToString(" · "),
         ).filter { it.isNotEmpty() }.forEach { content.put(label(it, 16f), 4) }
-        hike.entries.forEach { showEntry(content, it.time, it.text) }
+        hike.entries.forEach { showEntry(content, it.time, it.text, located = it.position != null) }
 
         val footer = footer()
-        footer.put(button("Edit") {
+        val actions = footer.put(row())
+        actions.put(button("Map") { open(Screen.Map(null, hike.position, screen)) }, weight = 1f)
+        actions.put(button("Edit") {
             draft = if (edit == null) hike.editable() else hike
             open(Screen.SheetEditing)
-        })
+        }, 8, 1f)
         if (edit != null) {
             val row = footer.put(row(), 8)
             if (edit.failed) {
@@ -482,7 +554,7 @@ class MainActivity : Activity() {
         val duration = labelled(content, "Duration in hours, or for example 3 d", field(), hike.duration)
         content.put(label("Waypoints and remarks", 14f, muted), 20)
         hike.entries.forEachIndexed { index, entry ->
-            showEntry(content, entry.time, entry.text.ifEmpty { "unnamed" }, named = entry.text.isNotEmpty()).setOnClickListener { editEntry(index, entry) }
+            showEntry(content, entry.time, entry.text.ifEmpty { "unnamed" }, named = entry.text.isNotEmpty(), located = entry.position != null).setOnClickListener { editEntry(index, entry) }
         }
         content.put(button("Add waypoint or remark", filled = false) { editEntry(hike.entries.size, null) }, 10)
 
@@ -538,7 +610,7 @@ class MainActivity : Activity() {
             (root.getChildAt(1) as ScrollView).let { it.post { it.scrollTo(0, scroll) } }
         }
         fun save() {
-            val done = SheetEntry(Layout.plainTime(time.text.toString().trim()), text.text.toString().trim(), entry?.source)
+            val done = SheetEntry(Layout.plainTime(time.text.toString().trim()), text.text.toString().trim(), entry?.position, entry?.source)
             changeEntries {
                 if (entry != null) removeAt(index)
                 if (done.time.isNotEmpty() || done.text.isNotEmpty()) add(index, done)
@@ -564,6 +636,132 @@ class MainActivity : Activity() {
         dialog.show()
         dialog.colorButtons()
         (if (entry == null) time else text).requestFocus()
+    }
+
+    // ---------- Map ----------
+
+    /** A waypoint on the map, or one that still needs a position. */
+    private class Place(val number: Int, val time: String, val text: String, val position: GeoPoint?, val at: ZonedDateTime?) {
+        val name = "$time $text".trim().ifEmpty { "unnamed" }
+    }
+
+    private fun showMap(target: Screen.Map): Unit = with(ui) {
+        val hike = target.hikeId?.let(store::find)
+        fun sheetHike() = store.sheetHikes.find { it.position == target.sheetPosition }
+        val title = hike?.title() ?: sheetHike()?.mountain ?: return open(Screen.List)
+        // A hike that has just been uploaded can be changed again as soon as it has been loaded from the spreadsheet.
+        val canEdit = hike?.status != Status.UPLOADED
+
+        fun places(): List<Place> = if (target.hikeId != null) {
+            store.find(target.hikeId)?.points.orEmpty().filter { it.time != null }.mapIndexed { i, p ->
+                Place(i + 1, p.timeText(), p.text, p.position, p.date.atTime(p.time).atZone(ZoneId.systemDefault()))
+            }
+        } else {
+            val sheet = sheetHike()
+            val day = sheet?.sortDate?.takeIf { it.isNotEmpty() && SINGLE_DAY.matches(sheet.date) }?.let(LocalDate::parse)
+            sheet?.entries.orEmpty().mapIndexed { i, e ->
+                val time = runCatching { LocalTime.parse(e.time) }.getOrNull()
+                Place(i + 1, e.time, e.text, e.position, if (day != null && time != null) day.atTime(time).atZone(ZoneId.systemDefault()) else null)
+            }
+        }
+
+        fun setPosition(number: Int, position: GeoPoint?) {
+            if (target.hikeId != null) {
+                val point = store.find(target.hikeId)?.points?.filter { it.time != null }?.getOrNull(number - 1) ?: return
+                locator.forget(point.id)
+                store.update(target.hikeId) { old -> old.copy(points = old.points.map { if (it.id == point.id) it.copy(position = position) else it }) }
+            } else {
+                val old = sheetHike() ?: return
+                val editable = if (store.editOf(old) == null) old.editable() else old
+                store.edit(editable.copy(entries = editable.entries.mapIndexed { i, e -> if (i == number - 1) e.copy(position = position) else e }))
+                UploadJob.schedule(this@MainActivity)
+            }
+        }
+
+        header(title, "Back") { open(target.from) }
+        val map = MapView(this@MainActivity)
+        map.contentDescription = "Map"
+        val frame = FrameLayout(this@MainActivity).apply { addView(map) }
+        root.addView(frame, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        fun overlay(gravity: Int, content: LinearLayout) = frame.addView(content.apply { setPadding(dp(10), dp(10), dp(10), dp(10)) },
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, gravity))
+        overlay(Gravity.TOP or Gravity.END, column().apply {
+            put(button("+", filled = false, height = 48, size = 20f) { map.zoomBy(1.0) }).contentDescription = "Zoom in"
+            put(button("−", filled = false, height = 48, size = 20f) { map.zoomBy(-1.0) }, 6).contentDescription = "Zoom out"
+        })
+        overlay(Gravity.TOP or Gravity.START, column().apply {
+            lateinit var switch: TextView
+            fun other() = MapStyle.entries.first { it != map.style }
+            switch = put(button(other().title, filled = false, height = 48, size = 15f) { map.style = other(); switch.text = other().title })
+        })
+
+        val footer = footer()
+        fun update() {
+            val places = places()
+            map.markers = places.mapNotNull { place -> place.position?.let { MapView.Marker(place.number, it) } }
+            val selected = places.find { it.number == map.selected }
+            footer.removeAllViews()
+            if (places.isEmpty()) {
+                footer.put(label("This hike has no waypoints yet.", 15f, muted))
+                return
+            }
+            fun select(number: Int) {
+                map.selected = number
+                places().find { it.number == number }?.position?.let { map.moveTo(it) }
+                update()
+            }
+            val choice = footer.put(row())
+            choice.put(button("‹", filled = false, height = 48, size = 20f) { select(((map.selected ?: 1) - 2 + places.size) % places.size + 1) })
+                .contentDescription = "Previous waypoint"
+            choice.put(column(), 10, 1f).apply {
+                put(label(selected?.let { "${it.number}. ${it.name}" } ?: "${map.markers.size} of ${places.size} entries have a position", 16f, bold = selected != null)).maxLines = 2
+                if (selected != null) put(label(selected.position?.toString() ?: "No position", 13f, muted), 2)
+            }
+            choice.put(button("›", filled = false, height = 48, size = 20f) { select((map.selected ?: 0) % places.size + 1) }, 10)
+                .contentDescription = "Next waypoint"
+            val actions = footer.put(row(), 8)
+            if (map.choosing && selected != null) {
+                actions.put(button("Set to the cross") { setPosition(selected.number, map.center); update() }, weight = 1.6f)
+                if (selected.position != null) actions.put(button("Remove", filled = false) { setPosition(selected.number, null); update() }, 8, 1f)
+                actions.put(button("Done", filled = false) { map.choosing = false; update() }, 8, 1f)
+            } else {
+                actions.put(button("Open in Bergfex") { openInBergfex(title, places()) }, weight = 1.3f)
+                if (canEdit) {
+                    actions.put(button("Set positions", filled = false) {
+                        map.choosing = true
+                        select(map.selected ?: places().firstOrNull { it.position == null }?.number ?: 1)
+                    }, 8, 1f)
+                }
+            }
+        }
+        map.onMarkerTap = { map.selected = it; if (map.choosing) places().find { p -> p.number == it }?.position?.let { p -> map.moveTo(p) }; update() }
+        update()
+        if (map.markers.isNotEmpty()) map.fit(map.markers.map { it.position }) else findMountain(title, map)
+    }
+
+    /** Starts the map near the mountain if no waypoint has a position yet. */
+    @Suppress("DEPRECATION")
+    private fun findMountain(name: String, map: MapView) {
+        if (!Geocoder.isPresent()) return
+        thread {
+            val found = runCatching { Geocoder(this, Locale.GERMAN).getFromLocationName(name, 1)?.firstOrNull() }.getOrNull() ?: return@thread
+            runOnUiThread { if (map.markers.isEmpty()) map.moveTo(GeoPoint(found.latitude, found.longitude), 13.0) }
+        }
+    }
+
+    private fun openInBergfex(title: String, places: List<Place>) {
+        val points = places.mapNotNull { place -> place.position?.let { Gpx.Point(place.name, it, place.at) } }
+        if (points.size < 2) {
+            AlertDialog.Builder(this).setTitle("Positions are missing").setMessage("At least two waypoints need a position.")
+                .setPositiveButton("OK", null).show().colorButtons()
+            return
+        }
+        val file = Gpx.save(this, title, points)
+        if (Gpx.openInBergfex(this, file)) return
+        AlertDialog.Builder(this).setTitle("Bergfex can't be opened directly")
+            .setMessage("Save the GPX file on your phone. Then open the settings in Bergfex, tap “GPX importieren” and choose the file.")
+            .setPositiveButton("Share file") { _, _ -> Gpx.share(this, file) }
+            .setNegativeButton("Cancel", null).show().colorButtons()
     }
 
     // ---------- Settings ----------
@@ -781,6 +979,8 @@ class MainActivity : Activity() {
 
     private companion object {
         const val CHOOSE_SPREADSHEET = 1
+        const val LOCATION_ACCESS = 2
+        val LOCATION_PERMISSIONS = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
         const val DRAFT = "draft"
         const val DOWNLOADING = "Downloading …"
         val SINGLE_DAY = Regex("""\d{1,2}\.\d{1,2}\.\d{2,4}""")

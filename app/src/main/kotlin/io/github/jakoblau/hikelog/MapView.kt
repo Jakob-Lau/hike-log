@@ -196,9 +196,10 @@ class MapView(context: Context) : View(context) {
     private fun drawCross(canvas: Canvas) {
         val x = width / 2f
         val y = height / 2f
-        val gap = 5 * density
-        val length = 22 * density
-        listOf(WHITE to 5f, SELECTED to 2.5f).forEach { (color, thickness) ->
+        // The number of a marker in the middle stays readable.
+        val gap = 19 * density
+        val length = 40 * density
+        listOf(WHITE to 6f, CROSS to 3f).forEach { (color, thickness) ->
             line.color = color
             line.strokeWidth = thickness * density
             canvas.drawLine(x - length, y, x - gap, y, line)
@@ -263,6 +264,7 @@ class MapView(context: Context) : View(context) {
         val DEFAULT_CENTER = GeoPoint(47.45, 10.35)
         const val WHITE = 0xFFFFFFFF.toInt()
         const val ROUTE = 0xFF1F5F3F.toInt()
+        const val CROSS = 0xFF202020.toInt()
         const val SELECTED = 0xFFC62828.toInt()
     }
 }

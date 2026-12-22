@@ -28,6 +28,7 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowLooper
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /** Walks through a whole hike in the real interface and keeps a picture of every screen. */
 @RunWith(RobolectricTestRunner::class)
@@ -135,7 +136,8 @@ class MainActivityTest {
         root.tap("Waypoint now")
         assertTrue(dialogView().texts().any { it.startsWith("Getting the position") })
         gps.simulateLocation(location(47.5, 10.4, accuracy = 40f))
-        ShadowLooper.idleMainLooper()
+        // The app asks for at most one position per second.
+        ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS)
         gps.simulateLocation(location(47.50123, 10.41234, accuracy = 8f))
         ShadowLooper.idleMainLooper()
         assertTrue(dialogView().texts().contains("Position: 47.50123, 10.41234"))

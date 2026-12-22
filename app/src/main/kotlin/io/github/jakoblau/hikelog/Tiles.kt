@@ -26,7 +26,7 @@ data class Tile(val style: MapStyle, val level: Int, val x: Int, val y: Int)
 /** Loads the map images that are on the screen. Images stay on the phone for a while, as the map services ask for. */
 class Tiles(context: Context, private val onLoaded: () -> Unit) {
     private val directory = File(context.cacheDir, "tiles")
-    private val userAgent = "hike-log/${AppUpdate.installedVersion(context)} (+https://github.com/Jakob-Lau/hike-log)"
+    private val userAgent = "hike-log/${AppUpdate.installedVersion(context)} (Android hiking app)"
     private val memory = object : LruCache<Tile, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: Tile, value: Bitmap) = value.byteCount
     }
